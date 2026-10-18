@@ -58,6 +58,46 @@ const updateHeaderTotals = async (headerId, session = null) => {
     header.totalDiscount = Math.round(totalDiscount * 100) / 100;
     header.grandTotal = grandTotal;
     await header.save(session ? { session } : {});
+
+    // Synchronize totals and items with StockOutPdf if record exists
+    try {
+        const StockOutPdf = require("../models/StockOutPdfModule");
+        let pdfQuery = StockOutPdf.findOne({ docNo: header.docNo });
+        if (session) pdfQuery = pdfQuery.session(session);
+        const pdfDoc = await pdfQuery;
+        if (pdfDoc) {
+            pdfDoc.subTotal = header.subTotal;
+            pdfDoc.totalDiscount = header.totalDiscount;
+            pdfDoc.grandTotal = header.grandTotal;
+            let itemsQuery = StockOutItem.find({ stockOutHeaderId: header._id }).populate("productId", "name unit");
+            if (session) itemsQuery = itemsQuery.session(session);
+            const populatedItems = await itemsQuery;
+            pdfDoc.items = populatedItems.map(item => {
+                const q = Number(item.quantity || 0);
+                const p = Number(item.sellingPrice || 0);
+                const itemTotal = Math.round(q * p * 100) / 100;
+                const dPct = Number(item.discountPercentage || 0);
+                const dAmt = (item.discountAmount !== undefined && item.discountAmount !== null && dPct === 0)
+                    ? Number(item.discountAmount)
+                    : Math.round(itemTotal * dPct / 100 * 100) / 100;
+                const netTotal = Math.round((itemTotal - dAmt) * 100) / 100;
+                return {
+                    productId: item.productId?._id || item.productId,
+                    productName: item.productId?.name || "Unknown",
+                    unit: item.productId?.unit || "",
+                    quantity: q,
+                    sellingPrice: p,
+                    discountPercentage: dPct,
+                    discountAmount: dAmt,
+                    itemTotal,
+                    netTotal
+                };
+            });
+            await pdfDoc.save(session ? { session } : {});
+        }
+    } catch (e) {
+        console.error("Error syncing StockOutPdf in updateHeaderTotals:", e);
+    }
 };
 
 const getAuthoritativeStock = async (productId, session = null) => {
@@ -640,17 +680,50 @@ const stockOutController = {
 
             const trainerQuery = req.query.trainer || req.query.trainerName || req.body?.trainer || req.body?.trainerName || "";
             const trainerId = req.query.trainerId || req.body?.trainerId || "";
+            const locationQuery = req.query.locationId || req.query.location || req.body?.locationId || req.body?.location || "";
             const targetTrainer = trainerQuery.trim();
+            const targetLocation = locationQuery.trim();
 
             // Resolve reference date (defaults to current date in server local time)
             const dateParam = req.query.date || req.query.today || req.body?.date || req.body?.today;
-            const refDate = (dateParam && moment(dateParam).isValid()) ? moment(dateParam) : moment();
+            const monthParam = req.query.month || req.body?.month;
+            const yearParam = req.query.year || req.body?.year;
 
-            const monthStr = refDate.format("YYYY-MM");
-            const fromDateStr = refDate.clone().startOf("month").format("YYYY-MM-DD");
-            const toDateStr = refDate.format("YYYY-MM-DD");
+            let refDate = (dateParam && moment(dateParam).isValid()) ? moment(dateParam) : moment();
 
-            if (!targetTrainer && !trainerId) {
+            let monthStr = refDate.format("YYYY-MM");
+            let fromDateStr = refDate.clone().startOf("month").format("YYYY-MM-DD");
+            let toDateStr = refDate.format("YYYY-MM-DD");
+
+            if (yearParam && monthParam) {
+                const y = Number(yearParam);
+                const m = Number(monthParam);
+                if (!isNaN(y) && !isNaN(m) && m >= 1 && m <= 12) {
+                    const mDate = moment(`${y}-${String(m).padStart(2, '0')}-01`, 'YYYY-MM-DD');
+                    if (mDate.isValid()) {
+                        refDate = mDate;
+                        monthStr = mDate.format("YYYY-MM");
+                        fromDateStr = mDate.clone().startOf("month").format("YYYY-MM-DD");
+                        toDateStr = mDate.clone().endOf("month").format("YYYY-MM-DD");
+                    }
+                }
+            }
+
+            if (req.query.toDate || req.query.endDate || req.body?.toDate || req.body?.endDate) {
+                const customTo = req.query.toDate || req.query.endDate || req.body?.toDate || req.body?.endDate;
+                if (moment(customTo).isValid()) {
+                    toDateStr = moment(customTo).format("YYYY-MM-DD");
+                }
+            }
+
+            if (req.query.fromDate || req.query.startDate || req.body?.fromDate || req.body?.startDate) {
+                const customFrom = req.query.fromDate || req.query.startDate || req.body?.fromDate || req.body?.startDate;
+                if (moment(customFrom).isValid()) {
+                    fromDateStr = moment(customFrom).format("YYYY-MM-DD");
+                }
+            }
+
+            if (!targetTrainer && !trainerId && !targetLocation) {
                 return res.status(200).json({
                     msg: "success",
                     trainerName: "",
@@ -665,13 +738,19 @@ const stockOutController = {
 
             const normTarget = targetTrainer.toLowerCase().replace(/[.\-_,]/g, ' ').replace(/\s+/g, ' ').trim();
 
-            // Broad date filter to cover buffer around current month
-            const queryStart = refDate.clone().startOf("month").subtract(3, "days").toDate();
-            const queryEnd = refDate.clone().endOf("day").add(3, "days").toDate();
+            // Broad date filter to cover buffer around current range
+            const queryStart = moment(fromDateStr).clone().subtract(2, "days").startOf("day").toDate();
+            const queryEnd = moment(toDateStr).clone().add(2, "days").endOf("day").toDate();
 
-            const headers = await StockOutHeader.find({
+            const headerFilter = {
                 date: { $gte: queryStart, $lte: queryEnd }
-            })
+            };
+
+            if (targetLocation && mongoose.Types.ObjectId.isValid(targetLocation)) {
+                headerFilter.location = new mongoose.Types.ObjectId(targetLocation);
+            }
+
+            const headers = await StockOutHeader.find(headerFilter)
                 .populate("location", "name doctorName trainerName")
                 .sort({ docNo: 1 })
                 .lean();
@@ -690,37 +769,65 @@ const stockOutController = {
 
             for (const h of headers) {
                 const pdf = pdfMap.get(Number(h.docNo));
-                const docTrainer = pdf?.trainerName || h.location?.trainerName || "";
+                const docTrainer = (pdf?.trainerName || h.location?.trainerName || "").trim();
                 const normDocTrainer = docTrainer.toLowerCase().replace(/[.\-_,]/g, ' ').replace(/\s+/g, ' ').trim();
 
                 // Check trainer match
-                let isTrainerMatch = false;
-                if (trainerId && h.location?._id && String(h.location._id) === String(trainerId)) {
-                    isTrainerMatch = true;
-                } else if (normTarget) {
-                    if (normDocTrainer === normTarget || normDocTrainer.includes(normTarget) || normTarget.includes(normDocTrainer)) {
+                if (normTarget) {
+                    if (!normDocTrainer) {
+                        // Document has no trainer: NEVER match a specific trainer query
+                        continue;
+                    }
+                    let isTrainerMatch = false;
+                    if (normDocTrainer === normTarget) {
+                        isTrainerMatch = true;
+                    } else if (normDocTrainer.length >= 3 && normTarget.includes(normDocTrainer)) {
+                        isTrainerMatch = true;
+                    } else if (normTarget.length >= 3 && normDocTrainer.includes(normTarget)) {
                         isTrainerMatch = true;
                     }
-                }
 
-                if (!isTrainerMatch) continue;
-
-                // Check transaction date belongs to current month and <= today
-                const docDateStr = moment(h.date || h.createdAt).format("YYYY-MM-DD");
-                if (docDateStr >= fromDateStr && docDateStr <= toDateStr) {
-                    let docNetTotal = Number(h.grandTotal ?? 0);
-                    if (isNaN(docNetTotal) || (h.totalDiscount > 0 && h.grandTotal === h.subTotal && h.subTotal > 0)) {
-                        docNetTotal = Math.round(((h.subTotal || 0) - (h.totalDiscount || 0)) * 100) / 100;
+                    if (!isTrainerMatch) {
+                        continue;
                     }
-                    totalExpense += docNetTotal;
-                    matchingDocs.push({
-                        docNo: h.docNo,
-                        date: docDateStr,
-                        grandTotal: docNetTotal,
-                        trainerName: docTrainer || targetTrainer,
-                        locationName: h.location?.name || pdf?.locationName || ""
-                    });
+                } else if (trainerId) {
+                    if (String(h.location?._id || '') !== String(trainerId)) {
+                        continue;
+                    }
                 }
+
+                // Location match (if specified)
+                if (targetLocation) {
+                    const docLocId = String(h.location?._id || h.location || '');
+                    const docLocName = (h.location?.name || pdf?.locationName || '').toLowerCase().trim();
+                    const targetLocNorm = targetLocation.toLowerCase().trim();
+
+                    const matchesLocId = docLocId && docLocId === targetLocation;
+                    const matchesLocName = docLocName && (docLocName === targetLocNorm || docLocName.includes(targetLocNorm));
+
+                    if (!matchesLocId && !matchesLocName) {
+                        continue;
+                    }
+                }
+
+                // Check transaction date belongs to range
+                const docDateStr = moment(h.date || h.createdAt).format("YYYY-MM-DD");
+                if (docDateStr < fromDateStr || docDateStr > toDateStr) {
+                    continue;
+                }
+
+                let docNetTotal = Number(h.grandTotal ?? 0);
+                if (isNaN(docNetTotal) || (h.totalDiscount > 0 && h.grandTotal === h.subTotal && h.subTotal > 0)) {
+                    docNetTotal = Math.round(((h.subTotal || 0) - (h.totalDiscount || 0)) * 100) / 100;
+                }
+                totalExpense += docNetTotal;
+                matchingDocs.push({
+                    docNo: h.docNo,
+                    date: docDateStr,
+                    grandTotal: docNetTotal,
+                    trainerName: docTrainer || targetTrainer,
+                    locationName: h.location?.name || pdf?.locationName || ""
+                });
             }
 
             const roundedTotal = Math.round(totalExpense * 100) / 100;
@@ -784,6 +891,11 @@ const stockOutController = {
                 date: header.date || header.createdAt,
                 createdAt: header.createdAt,
                 headerId: header._id,
+                location: locationObj,
+                locationId: locationId,
+                locationName: locationName,
+                doctorName: doctorName,
+                trainerName: trainerName,
                 subTotal: Math.round(subTotal * 100) / 100,
                 totalDiscount: Math.round(totalDiscount * 100) / 100,
                 grandTotal: Math.round(grandTotal * 100) / 100,
@@ -982,6 +1094,19 @@ const stockOutController = {
                 updates.find(u => u.locationId || u.location)?.locationId ||
                 updates.find(u => u.locationId || u.location)?.location;
 
+            let locationDoc = null;
+            if (docLocation) {
+                if (!mongoose.Types.ObjectId.isValid(docLocation)) {
+                    throw new Error("Invalid location identifier: " + docLocation);
+                }
+                let locQuery = Location.findById(docLocation);
+                if (session) locQuery = locQuery.session(session);
+                locationDoc = await locQuery;
+                if (!locationDoc) {
+                    throw new Error("Selected location not found");
+                }
+            }
+
             const inputDate = req.body?.documentDate || req.body?.date;
             let headerDateChanged = false;
             if (inputDate) {
@@ -996,7 +1121,7 @@ const stockOutController = {
                 const headerArr = await StockOutHeader.create(
                     [{
                         docNo: parsedDocNo,
-                        location: docLocation || null,
+                        location: locationDoc ? locationDoc._id : null,
                         date: inputDate && !isNaN(new Date(inputDate).getTime()) ? new Date(inputDate) : new Date(),
                         createdBy: req.user?._id || null,
                         createdByRole: req.user?.role || "user"
@@ -1011,8 +1136,8 @@ const stockOutController = {
                 );
             } else {
                 let headerModified = false;
-                if (docLocation && String(header.location) !== String(docLocation)) {
-                    header.location = docLocation;
+                if (locationDoc && String(header.location) !== String(locationDoc._id)) {
+                    header.location = locationDoc._id;
                     headerModified = true;
                 }
                 if (headerDateChanged) {
@@ -1029,15 +1154,36 @@ const stockOutController = {
                     { $set: { date: header.date } },
                     session ? { session } : {}
                 );
-                try {
-                    const StockOutPdf = require("../models/StockOutPdfModule");
+            }
+
+            if (locationDoc) {
+                await InventoryTransaction.updateMany(
+                    { docNo: header.docNo },
+                    { $set: { locationId: locationDoc._id } },
+                    session ? { session } : {}
+                );
+            }
+
+            try {
+                const StockOutPdf = require("../models/StockOutPdfModule");
+                const pdfUpdate = {};
+                if (headerDateChanged && header?.date) {
+                    pdfUpdate.date = header.date;
+                }
+                if (locationDoc) {
+                    pdfUpdate.locationId = locationDoc._id;
+                    pdfUpdate.locationName = locationDoc.name;
+                    if (locationDoc.trainerName) pdfUpdate.trainerName = locationDoc.trainerName;
+                    if (locationDoc.doctorName) pdfUpdate.veterinarian = locationDoc.doctorName;
+                }
+                if (Object.keys(pdfUpdate).length > 0) {
                     await StockOutPdf.updateMany(
                         { docNo: header.docNo },
-                        { $set: { date: header.date } }
+                        { $set: pdfUpdate }
                     );
-                } catch (e) {
-                    console.error("Error updating StockOutPdf date in bulkUpdate:", e);
                 }
+            } catch (e) {
+                console.error("Error updating StockOutPdf in bulkUpdate:", e);
             }
 
             const touchedProductIds = new Set();
@@ -1804,8 +1950,38 @@ const stockOutController = {
                 }
             }
 
-            if (req.body?.locationId || req.body?.location) {
-                header.location = req.body.locationId || req.body.location;
+            const targetLoc = req.body?.locationId || req.body?.location;
+            if (targetLoc) {
+                if (!mongoose.Types.ObjectId.isValid(targetLoc)) {
+                    return res.status(400).json({ msg: "error", result: "Invalid location identifier" });
+                }
+                const locDoc = await Location.findById(targetLoc);
+                if (!locDoc) {
+                    return res.status(400).json({ msg: "error", result: "Selected location not found" });
+                }
+                header.location = locDoc._id;
+
+                await InventoryTransaction.updateMany(
+                    { docNo: header.docNo },
+                    { $set: { locationId: locDoc._id } }
+                );
+
+                try {
+                    const StockOutPdf = require("../models/StockOutPdfModule");
+                    await StockOutPdf.updateMany(
+                        { docNo: header.docNo },
+                        {
+                            $set: {
+                                locationId: locDoc._id,
+                                locationName: locDoc.name,
+                                trainerName: locDoc.trainerName || "",
+                                veterinarian: locDoc.doctorName || ""
+                            }
+                        }
+                    );
+                } catch (e) {
+                    console.error("Error updating StockOutPdf location in updateDocument:", e);
+                }
             }
 
             if (req.body?.remarks !== undefined) {
@@ -1819,6 +1995,7 @@ const stockOutController = {
                 result: {
                     _id: header._id,
                     docNo: header.docNo,
+                    location: header.location,
                     date: header.date,
                     createdAt: header.createdAt
                 }

@@ -211,14 +211,17 @@ const Stockout = () => {
     }));
   }, [date, docLocationId, docTrainerName, stockOutItems]);
 
-  const fetchTrainerExpense = useCallback(async (trainer) => {
+  const fetchTrainerExpense = useCallback(async (trainer, locationId, txDate) => {
     const t = (trainer !== undefined ? trainer : docTrainerName || '').trim();
+    const locId = locationId !== undefined ? locationId : docLocationId;
+    const refDate = txDate !== undefined ? txDate : date;
+
     if (!t) {
       setTrainerExpense({
         trainerName: '',
-        month: moment().format('YYYY-MM'),
-        fromDate: moment().startOf('month').format('YYYY-MM-DD'),
-        toDate: moment().format('YYYY-MM-DD'),
+        month: moment(refDate || undefined).format('YYYY-MM'),
+        fromDate: moment(refDate || undefined).startOf('month').format('YYYY-MM-DD'),
+        toDate: moment(refDate || undefined).format('YYYY-MM-DD'),
         totalExpense: 0,
         documentsCount: 0,
         loading: false
@@ -228,16 +231,20 @@ const Stockout = () => {
 
     setTrainerExpense(prev => ({ ...prev, loading: true }));
     try {
+      const params = { trainer: t };
+      if (locId) params.locationId = locId;
+      if (refDate) params.date = refDate;
+
       const res = await axios.get(`${process.env.REACT_APP_DEVELOPMENT}/api/stockOut/trainer-expense`, {
-        params: { trainer: t },
+        params,
         headers: { token: accessToken }
       });
       if (res.data) {
         setTrainerExpense({
           trainerName: res.data.trainerName || t,
-          month: res.data.month || moment().format('YYYY-MM'),
-          fromDate: res.data.fromDate || moment().startOf('month').format('YYYY-MM-DD'),
-          toDate: res.data.toDate || moment().format('YYYY-MM-DD'),
+          month: res.data.month || moment(refDate || undefined).format('YYYY-MM'),
+          fromDate: res.data.fromDate || moment(refDate || undefined).startOf('month').format('YYYY-MM-DD'),
+          toDate: res.data.toDate || moment(refDate || undefined).format('YYYY-MM-DD'),
           totalExpense: Number(res.data.totalExpense || 0),
           documentsCount: Number(res.data.documentsCount || 0),
           loading: false
@@ -247,15 +254,15 @@ const Stockout = () => {
       console.error('Error fetching trainer expense:', err);
       setTrainerExpense(prev => ({ ...prev, loading: false }));
     }
-  }, [accessToken, docTrainerName]);
+  }, [accessToken, docTrainerName, docLocationId, date]);
 
   useEffect(() => {
     if (!docTrainerName.trim()) {
       setTrainerExpense({
         trainerName: '',
-        month: moment().format('YYYY-MM'),
-        fromDate: moment().startOf('month').format('YYYY-MM-DD'),
-        toDate: moment().format('YYYY-MM-DD'),
+        month: moment(date || undefined).format('YYYY-MM'),
+        fromDate: moment(date || undefined).startOf('month').format('YYYY-MM-DD'),
+        toDate: moment(date || undefined).format('YYYY-MM-DD'),
         totalExpense: 0,
         documentsCount: 0,
         loading: false
@@ -264,11 +271,11 @@ const Stockout = () => {
     }
 
     const timer = setTimeout(() => {
-      fetchTrainerExpense(docTrainerName);
+      fetchTrainerExpense(docTrainerName, docLocationId, date);
     }, 250);
 
     return () => clearTimeout(timer);
-  }, [docTrainerName, fetchTrainerExpense]);
+  }, [docTrainerName, docLocationId, date, fetchTrainerExpense]);
 
   useEffect(() => {
     if (formData.stockId) {
@@ -799,14 +806,14 @@ const Stockout = () => {
             { headers: { token: accessToken } }
           );
           const savedPdf = pdfRes.data?.data;
-          fetchTrainerExpense(docTrainerName);
+          fetchTrainerExpense(docTrainerName, docLocationId, date);
           showAlert(`Stock Out #${finalDocNo} and PDF records saved successfully! 🎉`, 'success');
           if (savedPdf?._id) {
             navigate(`/stockoutpdf/${savedPdf._id}?autoPrint=${isPrintFlow}`);
           }
         } catch (pdfErr) {
           console.warn('StockOutPdf record creation warning:', pdfErr);
-          fetchTrainerExpense(docTrainerName);
+          fetchTrainerExpense(docTrainerName, docLocationId, date);
           showAlert(`Stock Out #${finalDocNo} saved successfully! 🎉`, 'success');
         }
       })

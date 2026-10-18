@@ -199,11 +199,15 @@ const reportController = {
             });
 
             // Filter by Trainer if provided (and not 'all')
-            const targetTrainer = (trainerName || trainer || trainerId || '').trim().toLowerCase();
-            if (targetTrainer && targetTrainer !== 'all' && targetTrainer !== 'all trainers') {
+            const rawTargetTrainer = (trainerName || trainer || trainerId || '').trim();
+            const normTargetTrainer = rawTargetTrainer.toLowerCase().replace(/[.\-_,]/g, ' ').replace(/\s+/g, ' ').trim();
+            if (normTargetTrainer && normTargetTrainer !== 'all' && normTargetTrainer !== 'all trainers') {
                 rows = rows.filter(r => {
-                    const tName = (r.trainerName || '').toLowerCase();
-                    return tName === targetTrainer || tName.includes(targetTrainer);
+                    const normTName = (r.trainerName || '').toLowerCase().replace(/[.\-_,]/g, ' ').replace(/\s+/g, ' ').trim();
+                    if (!normTName) return false;
+                    return normTName === normTargetTrainer ||
+                        (normTargetTrainer.length >= 3 && normTName.includes(normTargetTrainer)) ||
+                        (normTName.length >= 3 && normTargetTrainer.includes(normTName));
                 });
             }
 

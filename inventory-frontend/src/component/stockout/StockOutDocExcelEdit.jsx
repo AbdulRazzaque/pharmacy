@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Card, CardContent } from '../../components/ui/card';
@@ -30,6 +30,8 @@ const StockOutDocExcelEdit = () => {
   const [docDateChanged, setDocDateChanged] = useState(false);
   const [docLocationId, setDocLocationId] = useState('');
   const [docLocationName, setDocLocationName] = useState('');
+  const [originalDocLocationId, setOriginalDocLocationId] = useState('');
+  const [docLocationChanged, setDocLocationChanged] = useState(false);
   const [trainerName, setTrainerName] = useState('');
   const [storeIncharge, setStoreIncharge] = useState('');
   const [takenBy, setTakenBy] = useState('');
@@ -65,7 +67,9 @@ const StockOutDocExcelEdit = () => {
     return ['productId', 'quantity', 'sellingPrice', 'discountPercentage', 'locationId', 'expiry'];
   }, []);
 
-  const hasUnsavedChanges = useMemo(() => Object.keys(dirtyRows).length > 0 || docDateChanged, [dirtyRows, docDateChanged]);
+  const hasUnsavedChanges = useMemo(() => {
+    return Object.keys(dirtyRows).length > 0 || docDateChanged || docLocationChanged;
+  }, [dirtyRows, docDateChanged, docLocationChanged]);
 
   // Intercept browser reload / tab close
   useEffect(() => {
@@ -167,6 +171,8 @@ const StockOutDocExcelEdit = () => {
       }
 
       // Fetch latest PDF record metadata
+      let pdfLocationId = '';
+      let pdfLocationName = '';
       try {
         const pdfRes = await axios.get(
           `${process.env.REACT_APP_DEVELOPMENT}/api/stockOutPdf/byDocNo/${docNo}`,
@@ -175,8 +181,10 @@ const StockOutDocExcelEdit = () => {
         if (pdfRes.data?.success && pdfRes.data.data) {
           const p = pdfRes.data.data;
           setDocDate(p.date);
-          setDocLocationId(p.locationId);
-          setDocLocationName(p.locationName);
+          pdfLocationId = p.locationId ? String(p.locationId) : '';
+          pdfLocationName = p.locationName || '';
+          setDocLocationId(pdfLocationId);
+          setDocLocationName(pdfLocationName);
           setTrainerName(p.trainerName || '');
           setStoreIncharge(p.storeIncharge || '');
           setTakenBy(p.takenBy || '');
@@ -196,16 +204,26 @@ const StockOutDocExcelEdit = () => {
         }
 
         const rawItems = docHeader.doc || [];
-        if (rawItems.length > 0) {
-          const firstLoc = rawItems[0].locationId || rawItems[0].location?._id || (typeof rawItems[0].location === 'string' ? rawItems[0].location : '');
-          if (firstLoc) {
-            setDocLocationId(prev => prev || String(firstLoc));
-            setDocLocationName(prev => prev || rawItems[0].locationName || rawItems[0].location?.name || '');
-          }
-          if (rawItems[0].trainerName) {
-            setTrainerName(prev => prev || rawItems[0].trainerName);
-          }
+        const headerLocId = docHeader.locationId || docHeader.location?._id || (typeof docHeader.location === 'string' ? docHeader.location : '');
+        const firstItemLoc = rawItems[0]?.locationId || rawItems[0]?.location?._id || (typeof rawItems[0]?.location === 'string' ? rawItems[0].location : '');
+        const finalInitialLocId = String(headerLocId || firstItemLoc || pdfLocationId || '');
+        const finalInitialLocName = docHeader.locationName || docHeader.location?.name || rawItems[0]?.locationName || rawItems[0]?.location?.name || pdfLocationName || '';
+
+        if (finalInitialLocId) {
+          setDocLocationId(finalInitialLocId);
+          setOriginalDocLocationId(finalInitialLocId);
+          setDocLocationName(finalInitialLocName);
         }
+        if (rawItems[0]?.trainerName) {
+          setTrainerName(prev => prev || rawItems[0].trainerName);
+        }
+        if (rawItems[0]?.doctorName) {
+          setVeterinarian(prev => prev || rawItems[0].doctorName);
+        }
+
+        setDocLocationChanged(false);
+        setDirtyRows({});
+
         // Map to format editable state and look up current available quantity
         const mapped = rawItems.map(item => {
           const itemPId = String(item.productId?._id || item.product?._id || item.productId || item.product || '');
@@ -226,6 +244,8 @@ const StockOutDocExcelEdit = () => {
             ? item.companyName
             : (item.productId?.companyName || item.product?.companyName || matchingStock?.companyName || '-');
 
+          const rowLocId = String(item.locationId || finalInitialLocId || '');
+
           return {
             _id: item._id,
             name: item.name || item.productId?.name || item.product?.name || '',
@@ -236,7 +256,7 @@ const StockOutDocExcelEdit = () => {
             quantity: currentItemQty,
             sellingPrice: item.sellingPrice || 0,
             discountPercentage: item.discountPercentage || 0,
-            locationId: item.locationId || '',
+            locationId: rowLocId,
             availableQty: availableQty,
             createdAt: item.createdAt,
             isDeleted: false
@@ -253,6 +273,113 @@ const StockOutDocExcelEdit = () => {
     } finally {
       setLoading(false);
     }
+  };
+
+  // Helper to re-evaluate available stock and applicable price for a given product, expiry and location
+  const getStockAndPriceForContext = useCallback((productId, expiry, locationId, originalRowQty = 0) => {
+    if (!productId) return { availableQty: 0, applicablePrice: null };
+    const pId = String(productId);
+    const normExpiry = expiry ? moment(expiry).format('YYYY-MM-DD') : '';
+
+    const matchingStock = stocks.find(s => {
+      const sPId = String(s.productId?._id || s.productId || '');
+      const sExpiry = s.expiry ? moment(s.expiry).format('YYYY-MM-DD') : '';
+      const expiryMatch = (!sExpiry && !normExpiry) || (sExpiry === normExpiry);
+      return sPId === pId && expiryMatch;
+    });
+
+    const remainingStockQty = matchingStock ? Number(matchingStock.quantity || 0) : 0;
+    const availableQty = remainingStockQty + Number(originalRowQty || 0);
+
+    const applicablePrice = (matchingStock && matchingStock.sellingPrice !== undefined && matchingStock.sellingPrice !== null)
+      ? Number(matchingStock.sellingPrice)
+      : null;
+
+    return { availableQty, applicablePrice };
+  }, [stocks]);
+
+  // Handle Document Header Location change
+  const handleHeaderLocationChange = (newLocId) => {
+    const selLoc = locations.find(l => String(l._id) === String(newLocId));
+    setDocLocationId(newLocId);
+    if (selLoc) {
+      setDocLocationName(selLoc.name);
+      if (selLoc.trainerName) setTrainerName(selLoc.trainerName);
+      if (selLoc.doctorName) setVeterinarian(selLoc.doctorName);
+    } else {
+      setDocLocationName('');
+    }
+
+    const isHeaderLocChanged = String(newLocId) !== String(originalDocLocationId);
+    setDocLocationChanged(isHeaderLocChanged);
+
+    // Cascade location change to all active items
+    const updated = items.map(item => {
+      if (item.isDeleted) return item;
+      const original = originalItems.find(orig => orig._id === item._id);
+      const origQty = original ? Number(original.quantity || 0) : 0;
+      const { availableQty, applicablePrice } = getStockAndPriceForContext(item.productId, item.expiry, newLocId, origQty);
+
+      const nextItem = {
+        ...item,
+        locationId: newLocId,
+        availableQty: availableQty
+      };
+
+      if (applicablePrice !== null && applicablePrice > 0 && (!item.sellingPrice || item.sellingPrice === original?.sellingPrice)) {
+        nextItem.sellingPrice = applicablePrice;
+      }
+
+      return nextItem;
+    });
+
+    setItems(updated);
+
+    // Update dirtyRows
+    setDirtyRows(prev => {
+      const next = { ...prev };
+      updated.forEach(item => {
+        const original = originalItems.find(orig => orig._id === item._id);
+        let rowChanged = false;
+        if (!original || item.isDeleted) {
+          rowChanged = true;
+        } else {
+          for (const col of columns) {
+            if (String(item[col] ?? '') !== String(original[col] ?? '')) {
+              rowChanged = true;
+              break;
+            }
+          }
+        }
+        if (rowChanged) {
+          next[item._id] = true;
+        } else {
+          delete next[item._id];
+        }
+      });
+      return next;
+    });
+
+    // Re-validate quantities against updated availableQty
+    setValidationErrors(prev => {
+      const newErrors = { ...prev };
+      updated.forEach(item => {
+        if (item.isDeleted) return;
+        const rowErrors = { ...(newErrors[item._id] || {}) };
+        const qty = Number(item.quantity || 0);
+        if (qty > Number(item.availableQty || 0)) {
+          rowErrors.quantity = `Quantity (${qty}) exceeds available stock (${item.availableQty || 0})`;
+        } else if (rowErrors.quantity && rowErrors.quantity.includes('exceeds available stock')) {
+          delete rowErrors.quantity;
+        }
+        if (Object.keys(rowErrors).length > 0) {
+          newErrors[item._id] = rowErrors;
+        } else {
+          delete newErrors[item._id];
+        }
+      });
+      return newErrors;
+    });
   };
 
   const showAlert = (message, type) => {
@@ -307,7 +434,40 @@ const StockOutDocExcelEdit = () => {
     const updated = [...items];
     const targetIdx = items.findIndex(item => item._id === rowId);
     if (targetIdx === -1) return;
+
     updated[targetIdx][colKey] = value;
+
+    const original = originalItems.find(item => item._id === rowId);
+    const origQty = original ? Number(original.quantity || 0) : 0;
+
+    // Location changed in line item
+    if (colKey === 'locationId') {
+      const { availableQty, applicablePrice } = getStockAndPriceForContext(
+        updated[targetIdx].productId,
+        updated[targetIdx].expiry,
+        value,
+        origQty
+      );
+      updated[targetIdx].availableQty = availableQty;
+      if (applicablePrice !== null && applicablePrice > 0 && (!updated[targetIdx].sellingPrice || updated[targetIdx].sellingPrice === original?.sellingPrice)) {
+        updated[targetIdx].sellingPrice = applicablePrice;
+      }
+
+      // Check if all active rows now share the same location
+      const activeRows = updated.filter(i => !i.isDeleted);
+      const allSame = activeRows.length > 0 && activeRows.every(i => String(i.locationId) === String(value));
+      if (allSame) {
+        const selLoc = locations.find(l => String(l._id) === String(value));
+        setDocLocationId(value);
+        if (selLoc) {
+          setDocLocationName(selLoc.name);
+          if (selLoc.trainerName) setTrainerName(selLoc.trainerName);
+          if (selLoc.doctorName) setVeterinarian(selLoc.doctorName);
+        }
+        setDocLocationChanged(String(value) !== String(originalDocLocationId));
+      }
+    }
+
     setItems(updated);
 
     // Validate cell value
@@ -316,6 +476,8 @@ const StockOutDocExcelEdit = () => {
       const qty = parseInt(value, 10);
       if (Number.isNaN(qty) || qty < 0) {
         errorMsg = 'Quantity cannot be negative';
+      } else if (qty > Number(updated[targetIdx].availableQty || 0)) {
+        errorMsg = `Quantity (${qty}) exceeds available stock (${updated[targetIdx].availableQty || 0})`;
       }
     } else if (colKey === 'sellingPrice') {
       const price = parseFloat(value);
@@ -327,11 +489,16 @@ const StockOutDocExcelEdit = () => {
       if (Number.isNaN(disc) || disc < 0 || disc > 100) {
         errorMsg = 'Discount % must be 0 to 100';
       }
+    } else if (colKey === 'locationId') {
+      const qty = Number(updated[targetIdx].quantity || 0);
+      if (qty > Number(updated[targetIdx].availableQty || 0)) {
+        errorMsg = `Quantity (${qty}) exceeds available stock (${updated[targetIdx].availableQty || 0})`;
+      }
     }
 
     setValidationErrors(prev => {
-      const rowErrors = { ...prev[rowId], [colKey]: errorMsg };
-      if (!errorMsg) delete rowErrors[colKey];
+      const rowErrors = { ...prev[rowId], [colKey === 'locationId' ? 'quantity' : colKey]: errorMsg };
+      if (!errorMsg) delete rowErrors[colKey === 'locationId' ? 'quantity' : colKey];
 
       const newErrors = { ...prev, [rowId]: rowErrors };
       if (Object.keys(rowErrors).length === 0) delete newErrors[rowId];
@@ -339,13 +506,12 @@ const StockOutDocExcelEdit = () => {
     });
 
     // Check if row changed from original
-    const original = originalItems.find(item => item._id === rowId);
     let rowChanged = false;
     if (!original) {
       rowChanged = true;
     } else {
       for (const col of columns) {
-        if (String(updated[targetIdx][col]) !== String(original[col])) {
+        if (String(updated[targetIdx][col] ?? '') !== String(original[col] ?? '')) {
           rowChanged = true;
           break;
         }
@@ -384,6 +550,28 @@ const StockOutDocExcelEdit = () => {
     updated[targetIdx].availableQty = stockEntry.availableQty ?? 0;
     setItems(updated);
 
+    const qty = Number(updated[targetIdx].quantity || 0);
+    const avail = Number(stockEntry.availableQty || 0);
+    if (qty > avail) {
+      setValidationErrors(prev => ({
+        ...prev,
+        [rowId]: {
+          ...(prev[rowId] || {}),
+          quantity: `Quantity (${qty}) exceeds available stock (${avail})`
+        }
+      }));
+    } else {
+      setValidationErrors(prev => {
+        const rowErrors = { ...(prev[rowId] || {}) };
+        if (rowErrors.quantity && rowErrors.quantity.includes('exceeds available stock')) {
+          delete rowErrors.quantity;
+        }
+        const next = { ...prev, [rowId]: rowErrors };
+        if (Object.keys(rowErrors).length === 0) delete next[rowId];
+        return next;
+      });
+    }
+
     setDirtyRows(prev => ({ ...prev, [rowId]: true }));
   };
 
@@ -418,7 +606,7 @@ const StockOutDocExcelEdit = () => {
     }
 
     const modifiedList = items.filter(item => dirtyRows[item._id]);
-    if (modifiedList.length === 0 && !docDateChanged) {
+    if (modifiedList.length === 0 && !docDateChanged && !docLocationChanged) {
       showAlert('No modifications detected.', 'default');
       return;
     }
@@ -449,36 +637,45 @@ const StockOutDocExcelEdit = () => {
         showAlert(`Quantity for "${item.name || 'Unnamed'}" exceeds available inventory stock of ${item.availableQty || 0}.`, 'error');
         return;
       }
-      if (isAdmin && Number(item.sellingPrice) <= 0) {
-        showAlert(`Selling price must be positive for "${item.name || 'Unnamed'}".`, 'error');
+      if (isAdmin && Number(item.sellingPrice) < 0) {
+        showAlert(`Selling price cannot be negative for "${item.name || 'Unnamed'}".`, 'error');
         return;
       }
     }
 
     try {
       setSaving(true);
-      const locToUse = docLocationId || modifiedList.find(i => i.locationId)?.locationId || items.find(i => i.locationId)?.locationId || locations[0]?._id || '';
-      
-      let dateUpdateSuccess = true;
-      if (docDateChanged && docDate) {
+      const locToUse = docLocationId || modifiedList.find(i => i.locationId)?.locationId || items.find(i => i.locationId)?.locationId || originalDocLocationId || locations[0]?._id || '';
+
+      let headerUpdateSuccess = true;
+      if (docDateChanged || docLocationChanged) {
         try {
+          const patchPayload = {};
+          if (docDateChanged && docDate) {
+            patchPayload.documentDate = docDate;
+            patchPayload.date = docDate;
+          }
+          if (locToUse) {
+            patchPayload.location = locToUse;
+            patchPayload.locationId = locToUse;
+          }
           const dateRes = await axios.patch(
             `${process.env.REACT_APP_DEVELOPMENT}/api/stockOut/documents/${docNo}`,
-            { documentDate: docDate, date: docDate },
+            patchPayload,
             { headers: { token } }
           );
           if (dateRes.data?.msg !== 'success') {
-            dateUpdateSuccess = false;
-            showAlert(dateRes.data?.result || 'Failed to update document date.', 'error');
+            headerUpdateSuccess = false;
+            showAlert(dateRes.data?.result || 'Failed to update document header.', 'error');
           }
         } catch (e) {
-          dateUpdateSuccess = false;
-          console.error("Error updating document date:", e);
-          showAlert(e.response?.data?.result || 'Failed to update document date.', 'error');
+          headerUpdateSuccess = false;
+          console.error("Error updating document header:", e);
+          showAlert(e.response?.data?.result || 'Failed to update document header.', 'error');
         }
       }
 
-      if (!dateUpdateSuccess) {
+      if (!headerUpdateSuccess) {
         setSaving(false);
         return;
       }
@@ -498,16 +695,21 @@ const StockOutDocExcelEdit = () => {
         );
 
         if (res.data?.msg === 'success') {
-          showAlert(`✔ Document date & ${res.data.count || modifiedList.length} rows updated successfully.`, 'success');
+          showAlert(`✔ Stock Out Document #${docNo} saved successfully.`, 'success');
           setDirtyRows({});
           setDocDateChanged(false);
+          setDocLocationChanged(false);
+          setOriginalDocLocationId(locToUse);
           await fetchData();
         } else {
           showAlert(res.data?.result || 'Failed to update records.', 'error');
         }
-      } else if (docDateChanged) {
-        showAlert('✔ Document Date Created updated successfully.', 'success');
+      } else if (docDateChanged || docLocationChanged) {
+        showAlert(`✔ Stock Out Document #${docNo} details updated successfully.`, 'success');
+        setDirtyRows({});
         setDocDateChanged(false);
+        setDocLocationChanged(false);
+        setOriginalDocLocationId(locToUse);
         await fetchData();
       }
     } catch (err) {
@@ -635,6 +837,8 @@ const StockOutDocExcelEdit = () => {
       }
     } else if (action === 'discard') {
       setDirtyRows({});
+      setDocDateChanged(false);
+      setDocLocationChanged(false);
       if (nextPath === -1) {
         navigate(-1);
       } else {
@@ -773,17 +977,17 @@ const StockOutDocExcelEdit = () => {
 
             {/* Location */}
             <div>
-              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
-                Location
+              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5 flex items-center justify-between">
+                <span>Location *</span>
+                {docLocationChanged && (
+                  <span className="text-[10px] font-bold text-teal-700 bg-teal-100 dark:bg-teal-950/40 px-2 py-0.5 rounded-full border border-teal-300">
+                    Location Modified
+                  </span>
+                )}
               </label>
               <select
                 value={docLocationId}
-                onChange={(e) => {
-                  const locId = e.target.value;
-                  const selLoc = locations.find(l => l._id === locId);
-                  setDocLocationId(locId);
-                  if (selLoc) setDocLocationName(selLoc.name);
-                }}
+                onChange={(e) => handleHeaderLocationChange(e.target.value)}
                 className="w-full h-10 px-3 text-sm border border-gray-300 dark:border-gray-600 rounded-lg shadow-sm bg-white dark:bg-gray-900 focus:ring-2 focus:ring-blue-500 focus:outline-none text-gray-900 dark:text-gray-100"
               >
                 <option value="">Select Location</option>
@@ -882,7 +1086,6 @@ const StockOutDocExcelEdit = () => {
                 <tbody className="divide-y divide-gray-200 text-sm">
                   {paginatedItems.map((item, idx) => {
                     const globalIdx = (page - 1) * pageSize + idx;
-                    const originalIdx = items.indexOf(item);
                     const isRowDirty = dirtyRows[item._id];
                     const isRowInvalid = validationErrors[item._id] && Object.keys(validationErrors[item._id]).length > 0;
                     const rowItemTotal = Number(item.quantity || 0) * Number(item.sellingPrice || 0);
