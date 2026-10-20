@@ -274,7 +274,7 @@ const stockOutController = {
                         expiry: item.expiry,
                         stockBalanceId: item.stockBalanceId,
                         stockBalanceIds: item.stockBalanceIds,
-                        locationId: item.locationId || null,
+                        locationId: item.locationId || location || null,
                         session,
                         StockBalanceModel: StockBalance
                     });
@@ -402,7 +402,7 @@ const stockOutController = {
                     expiry: item.expiry,
                     stockBalanceId: item.stockBalanceId,
                     stockBalanceIds: item.stockBalanceIds,
-                    locationId: item.locationId || null,
+                    locationId: item.locationId || location || null,
                     session,
                     StockBalanceModel: StockBalance
                 });
@@ -442,7 +442,7 @@ const stockOutController = {
                             expiry: item.expiry,
                             stockBalanceId: item.stockBalanceId,
                             stockBalanceIds: item.stockBalanceIds,
-                            locationId: item.locationId || null,
+                            locationId: item.locationId || location || null,
                             session,
                             StockBalanceModel: StockBalance
                         });
@@ -930,6 +930,8 @@ const stockOutController = {
                         netTotal: nTotal,
                         prevQuantity: 0,
                         expiry: item.expiry,
+                        batchNumber: item.batchNumber || "",
+                        stockBalanceId: item.stockBalanceId?._id || item.stockBalanceId || null,
                         date: header.date || item.createdAt,
                         createdAt: item.createdAt,
                         remarks: item.remarks
@@ -991,7 +993,7 @@ const stockOutController = {
                     productId,
                     expiry: item.expiry,
                     stockBalanceId: item.stockBalanceId,
-                    locationId: item.locationId || null,
+                    locationId: item.locationId || targetLocation || null,
                     StockBalanceModel: StockBalance
                 });
                 if (totalAvailable < diff) {
@@ -1006,8 +1008,17 @@ const stockOutController = {
                     const balQty = Number(bal.quantity) || 0;
                     if (balQty <= 0) continue;
                     const takeQty = Math.min(remaining, balQty);
-                    bal.quantity = balQty - takeQty;
-                    await bal.save();
+                    const updatedBal = await StockBalance.findOneAndUpdate(
+                        { _id: bal._id, productId: new mongoose.Types.ObjectId(String(productId)), quantity: { $gte: takeQty } },
+                        { $inc: { quantity: -takeQty } },
+                        { new: true }
+                    );
+                    if (!updatedBal) {
+                        return res.status(400).json({
+                            msg: "error",
+                            result: `Stock balance changed concurrently. Please try again.`
+                        });
+                    }
                     remaining -= takeQty;
                 }
             } else if (diff < 0) {
@@ -1024,11 +1035,11 @@ const stockOutController = {
                     bal = await StockBalance.findOne({ productId: item.productId }).sort({ createdAt: -1 });
                 }
                 if (bal) {
-                    bal.quantity = (bal.quantity || 0) + returnQty;
-                    await bal.save();
+                    await StockBalance.findByIdAndUpdate(bal._id, { $inc: { quantity: returnQty } });
                 } else {
                     await StockBalance.create({
                         productId: item.productId,
+                        locationId: targetLocation || null,
                         expiry: normalizeExpiryDate(item.expiry),
                         batchNumber: item.batchNumber || "",
                         quantity: returnQty,
@@ -1206,13 +1217,15 @@ const stockOutController = {
                         throw new Error(`Product not found for ID: ${pId}`);
                     }
 
+                    const itemLoc = update.locationId || update.location || (locationDoc && locationDoc._id) || header.location || null;
+
                     // Resolve eligible underlying balances for this item (pooling same-expiry lots)
                     const { eligibleBalances, totalAvailable } = await resolveEligibleBalances({
                         productId: pId,
                         expiry: update.expiry,
                         stockBalanceId: update.stockBalanceId,
                         stockBalanceIds: update.stockBalanceIds,
-                        locationId: header.location,
+                        locationId: itemLoc,
                         session,
                         StockBalanceModel: StockBalance
                     });
@@ -1230,10 +1243,17 @@ const stockOutController = {
                         if (balQty <= 0) continue;
 
                         const takeQty = Math.min(remaining, balQty);
-                        const prevQty = balQty;
-                        bal.quantity -= takeQty;
-                        await bal.save(session ? { session } : {});
+                        const updatedBal = await StockBalance.findOneAndUpdate(
+                            { _id: bal._id, productId: new mongoose.Types.ObjectId(String(pId)), quantity: { $gte: takeQty } },
+                            { $inc: { quantity: -takeQty } },
+                            { new: true, session }
+                        );
 
+                        if (!updatedBal) {
+                            throw new Error(`Insufficient stock for "${productDoc.name}". Stock was modified concurrently.`);
+                        }
+
+                        const prevQty = updatedBal.quantity + takeQty;
                         const itemDiscPct = Number(update.discountPercentage || 0);
                         if (isNaN(itemDiscPct) || itemDiscPct < 0 || itemDiscPct > 100) {
                             throw new Error(`Invalid discount percentage (${update.discountPercentage})`);
@@ -1247,12 +1267,12 @@ const stockOutController = {
                             [{
                                 stockOutHeaderId: header._id,
                                 productId: pId,
-                                stockBalanceId: bal._id,
+                                stockBalanceId: updatedBal._id,
                                 quantity: takeQty,
                                 sellingPrice: itemPrice,
-                                purchasingPrice: bal.purchasingPrice || 0,
-                                expiry: bal.expiry,
-                                batchNumber: bal.batchNumber || "",
+                                purchasingPrice: updatedBal.purchasingPrice || 0,
+                                expiry: updatedBal.expiry,
+                                batchNumber: updatedBal.batchNumber || "",
                                 remarks: remarks || "Stock Out added via bulk update",
                                 discountPercentage: itemDiscPct,
                                 discountAmount,
@@ -1265,15 +1285,15 @@ const stockOutController = {
 
                         const txn = new InventoryTransaction({
                             productId: pId,
-                            stockBalanceId: bal._id,
-                            locationId: header.location,
-                            batchNumber: bal.batchNumber || "",
-                            expiry: bal.expiry,
+                            stockBalanceId: updatedBal._id,
+                            locationId: itemLoc,
+                            batchNumber: updatedBal.batchNumber || "",
+                            expiry: updatedBal.expiry,
                             quantityDelta: -takeQty,
                             previousBalance: prevQty,
-                            newBalance: bal.quantity,
-                            unitCost: bal.purchasingPrice || 0,
-                            sellingPrice: Number(sellingPrice ?? bal.sellingPrice ?? 0),
+                            newBalance: updatedBal.quantity,
+                            unitCost: updatedBal.purchasingPrice || 0,
+                            sellingPrice: Number(sellingPrice ?? updatedBal.sellingPrice ?? 0),
                             transactionType: "STOCK_OUT",
                             referenceType: "StockOut",
                             referenceId: outItem._id,
@@ -1317,8 +1337,7 @@ const stockOutController = {
                         }
 
                         if (bal) {
-                            bal.quantity = (bal.quantity || 0) + oldQty;
-                            await bal.save(session ? { session } : {});
+                            await StockBalance.findByIdAndUpdate(bal._id, { $inc: { quantity: oldQty } }, { session });
                         } else {
                             await StockBalance.create(
                                 [{
@@ -1327,7 +1346,8 @@ const stockOutController = {
                                     batchNumber: item.batchNumber || null,
                                     quantity: oldQty,
                                     purchasingPrice: item.purchasingPrice || 0,
-                                    sellingPrice: item.sellingPrice || 0
+                                    sellingPrice: item.sellingPrice || 0,
+                                    locationId: item.locationId || null
                                 }],
                                 session ? { session } : {}
                             );
@@ -1345,15 +1365,17 @@ const stockOutController = {
                     else if (productChanged) {
                         // Return old product quantity to old product stock balance
                         let oldBal = null;
-                        if (oldExpiry) {
+                        if (item.stockBalanceId) {
+                            oldBal = await StockBalance.findById(item.stockBalanceId).session(session);
+                        }
+                        if (!oldBal && oldExpiry) {
                             oldBal = await findMatchingStockBalance(oldProductId, oldExpiry, item.batchNumber, item.locationId, session);
                         }
                         if (!oldBal) {
                             oldBal = await StockBalance.findOne({ productId: oldProductId }).sort({ createdAt: -1 }).session(session);
                         }
                         if (oldBal) {
-                            oldBal.quantity = (oldBal.quantity || 0) + oldQty;
-                            await oldBal.save(session ? { session } : {});
+                            await StockBalance.findByIdAndUpdate(oldBal._id, { $inc: { quantity: oldQty } }, { session });
                         } else {
                             await StockBalance.create(
                                 [{
@@ -1362,7 +1384,8 @@ const stockOutController = {
                                     batchNumber: item.batchNumber || null,
                                     quantity: oldQty,
                                     purchasingPrice: item.purchasingPrice || 0,
-                                    sellingPrice: item.sellingPrice || 0
+                                    sellingPrice: item.sellingPrice || 0,
+                                    locationId: item.locationId || null
                                 }],
                                 session ? { session } : {}
                             );
@@ -1375,64 +1398,58 @@ const stockOutController = {
                             throw new Error(`Product not found for ID: ${newProductId}`);
                         }
 
-                        let deducted = 0;
-                        let targetPurchasingPrice = 0;
-                        let targetSellingPrice = Number(sellingPrice ?? productDoc.sellingPrice ?? 0);
-                        let actualExpiry = newExpiry;
+                        const itemLoc = update.locationId || update.location || (locationDoc && locationDoc._id) || header.location || null;
+                        const { eligibleBalances, totalAvailable } = await resolveEligibleBalances({
+                            productId: newProductId,
+                            expiry: update.expiry,
+                            stockBalanceId: update.stockBalanceId,
+                            stockBalanceIds: update.stockBalanceIds,
+                            locationId: itemLoc,
+                            session,
+                            StockBalanceModel: StockBalance
+                        });
 
-                        if (newExpiry) {
-                            let batchBal = await StockBalance.findOne({
-                                productId: mongoose.Types.ObjectId(newProductId),
-                                expiry: newExpiry,
-                                quantity: { $gte: newQty }
-                            }).session(session);
-
-                            if (batchBal) {
-                                batchBal.quantity -= newQty;
-                                targetPurchasingPrice = batchBal.purchasingPrice || 0;
-                                await batchBal.save(session ? { session } : {});
-                                deducted = newQty;
-                            }
+                        if (totalAvailable < newQty) {
+                            const normExp = normalizeExpiryDate(update.expiry);
+                            const expFormatted = normExp ? moment(normExp).format('DD/MM/YYYY') : 'None';
+                            throw new Error(`Insufficient stock for "${productDoc.name}" (Expiry: ${expFormatted}). Requested: ${newQty}, Available: ${totalAvailable}`);
                         }
 
-                        if (deducted < newQty) {
-                            const needed = newQty - deducted;
-                            const balances = await StockBalance.find({
-                                productId: mongoose.Types.ObjectId(newProductId),
-                                quantity: { $gt: 0 }
-                            }).sort({ expiry: 1, createdAt: 1 }).session(session);
-
-                            const totalAvailable = balances.reduce((sum, b) => sum + (b.quantity || 0), 0);
-                            if (totalAvailable < needed) {
-                                throw new Error(`Insufficient stock for "${productDoc.name}". Requested: ${newQty}, Available: ${totalAvailable + deducted}`);
+                        let remaining = newQty;
+                        let lastUpdatedBal = null;
+                        for (const b of eligibleBalances) {
+                            if (remaining <= 0) break;
+                            const balQty = Number(b.quantity) || 0;
+                            if (balQty <= 0) continue;
+                            const takeQty = Math.min(remaining, balQty);
+                            const updatedBal = await StockBalance.findOneAndUpdate(
+                                { _id: b._id, productId: new mongoose.Types.ObjectId(String(newProductId)), quantity: { $gte: takeQty } },
+                                { $inc: { quantity: -takeQty } },
+                                { new: true, session }
+                            );
+                            if (!updatedBal) {
+                                throw new Error(`Stock for "${productDoc.name}" changed concurrently.`);
                             }
-
-                            let remaining = needed;
-                            for (const b of balances) {
-                                if (remaining <= 0) break;
-                                const takeQty = Math.min(remaining, b.quantity);
-                                b.quantity -= takeQty;
-                                targetPurchasingPrice = b.purchasingPrice || targetPurchasingPrice;
-                                if (!actualExpiry) actualExpiry = b.expiry;
-                                await b.save(session ? { session } : {});
-                                remaining -= takeQty;
-                            }
+                            lastUpdatedBal = updatedBal;
+                            remaining -= takeQty;
                         }
 
                         const itemDiscPct = Number(update.discountPercentage !== undefined ? update.discountPercentage : (item.discountPercentage || 0));
                         if (isNaN(itemDiscPct) || itemDiscPct < 0 || itemDiscPct > 100) {
                             throw new Error("Discount percentage must be between 0 and 100");
                         }
-                        const itemPrice = Number(sellingPrice ?? targetSellingPrice ?? item.sellingPrice ?? 0);
+                        const itemPrice = Number(sellingPrice ?? lastUpdatedBal?.sellingPrice ?? productDoc.sellingPrice ?? item.sellingPrice ?? 0);
                         const itemTotal = Math.round((newQty * itemPrice) * 100) / 100;
                         const discountAmount = Math.round((itemTotal * itemDiscPct / 100) * 100) / 100;
                         const netTotal = Math.round((itemTotal - discountAmount) * 100) / 100;
 
                         item.productId = newProductId;
+                        item.stockBalanceId = lastUpdatedBal?._id || item.stockBalanceId;
                         item.quantity = newQty;
                         item.sellingPrice = itemPrice;
-                        item.purchasingPrice = targetPurchasingPrice;
-                        item.expiry = actualExpiry;
+                        item.purchasingPrice = lastUpdatedBal?.purchasingPrice || 0;
+                        item.expiry = lastUpdatedBal?.expiry || update.expiry;
+                        item.batchNumber = lastUpdatedBal?.batchNumber || update.batchNumber || "";
                         item.discountPercentage = itemDiscPct;
                         item.discountAmount = discountAmount;
                         item.itemTotal = itemTotal;
@@ -1447,11 +1464,13 @@ const stockOutController = {
                             {
                                 $set: {
                                     productId: newProductId,
-                                    expiry: actualExpiry,
+                                    stockBalanceId: lastUpdatedBal?._id,
+                                    expiry: item.expiry,
+                                    batchNumber: item.batchNumber,
                                     quantityDelta: -newQty,
                                     sellingPrice: item.sellingPrice,
                                     unitCost: item.purchasingPrice,
-                                    locationId: header.location || undefined
+                                    locationId: itemLoc || undefined
                                 }
                             },
                             session ? { session } : {}
@@ -1461,85 +1480,115 @@ const stockOutController = {
                     }
                     // 2c. Same product, update quantity / expiry / pricing
                     else {
+                        const itemLoc = update.locationId || update.location || (locationDoc && locationDoc._id) || header.location || null;
                         if (expiryChanged) {
                             // Return old quantity to old expiry batch
                             let oldBal = null;
-                            if (oldExpiry) {
-                                oldBal = await StockBalance.findOne({
-                                    productId: oldProductId,
-                                    expiry: oldExpiry
-                                }).session(session);
+                            if (item.stockBalanceId) {
+                                oldBal = await StockBalance.findById(item.stockBalanceId).session(session);
+                            }
+                            if (!oldBal && oldExpiry) {
+                                oldBal = await findMatchingStockBalance(oldProductId, oldExpiry, item.batchNumber, item.locationId, session);
                             }
                             if (!oldBal) {
                                 oldBal = await StockBalance.findOne({ productId: oldProductId }).sort({ createdAt: -1 }).session(session);
                             }
                             if (oldBal) {
-                                oldBal.quantity = (oldBal.quantity || 0) + oldQty;
-                                await oldBal.save(session ? { session } : {});
+                                await StockBalance.findByIdAndUpdate(oldBal._id, { $inc: { quantity: oldQty } }, { session });
                             }
 
                             // Deduct new quantity from new expiry batch
-                            const balances = await StockBalance.find({
-                                productId: mongoose.Types.ObjectId(oldProductId),
-                                quantity: { $gt: 0 }
-                            }).sort({ expiry: 1, createdAt: 1 }).session(session);
+                            const { eligibleBalances, totalAvailable } = await resolveEligibleBalances({
+                                productId: oldProductId,
+                                expiry: update.expiry,
+                                stockBalanceId: update.stockBalanceId,
+                                stockBalanceIds: update.stockBalanceIds,
+                                locationId: itemLoc,
+                                session,
+                                StockBalanceModel: StockBalance
+                            });
 
-                            const totalAvailable = balances.reduce((sum, b) => sum + (b.quantity || 0), 0);
                             if (totalAvailable < newQty) {
                                 throw new Error(`Insufficient stock for updated expiry batch. Requested: ${newQty}, Available: ${totalAvailable}`);
                             }
 
                             let remaining = newQty;
-                            for (const b of balances) {
+                            let lastBal = null;
+                            for (const b of eligibleBalances) {
                                 if (remaining <= 0) break;
-                                const takeQty = Math.min(remaining, b.quantity);
-                                b.quantity -= takeQty;
-                                await b.save(session ? { session } : {});
+                                const balQty = Number(b.quantity) || 0;
+                                if (balQty <= 0) continue;
+                                const takeQty = Math.min(remaining, balQty);
+                                const updatedBal = await StockBalance.findOneAndUpdate(
+                                    { _id: b._id, productId: new mongoose.Types.ObjectId(String(oldProductId)), quantity: { $gte: takeQty } },
+                                    { $inc: { quantity: -takeQty } },
+                                    { new: true, session }
+                                );
+                                if (!updatedBal) {
+                                    throw new Error(`Stock changed concurrently during expiry update.`);
+                                }
+                                lastBal = updatedBal;
                                 remaining -= takeQty;
                             }
-                            item.expiry = newExpiry;
+                            item.expiry = lastBal?.expiry || update.expiry;
+                            if (lastBal) {
+                                item.stockBalanceId = lastBal._id;
+                                item.batchNumber = lastBal.batchNumber || "";
+                            }
                         } else {
                             const diff = newQty - oldQty;
                             if (diff > 0) {
-                                const balances = await StockBalance.find({
-                                    productId: mongoose.Types.ObjectId(oldProductId),
-                                    quantity: { $gt: 0 }
-                                }).sort({ expiry: 1, createdAt: 1 }).session(session);
+                                const { eligibleBalances, totalAvailable } = await resolveEligibleBalances({
+                                    productId: oldProductId,
+                                    expiry: item.expiry,
+                                    stockBalanceId: item.stockBalanceId,
+                                    locationId: itemLoc,
+                                    session,
+                                    StockBalanceModel: StockBalance
+                                });
 
-                                const totalAvailable = balances.reduce((sum, b) => sum + (b.quantity || 0), 0);
                                 if (totalAvailable < diff) {
                                     throw new Error(`Insufficient stock to increase quantity. Needed: ${diff}, Available: ${totalAvailable}`);
                                 }
 
                                 let remaining = diff;
-                                for (const bal of balances) {
+                                for (const bal of eligibleBalances) {
                                     if (remaining <= 0) break;
-                                    const takeQty = Math.min(remaining, bal.quantity);
-                                    bal.quantity -= takeQty;
-                                    await bal.save(session ? { session } : {});
+                                    const balQty = Number(bal.quantity) || 0;
+                                    if (balQty <= 0) continue;
+                                    const takeQty = Math.min(remaining, balQty);
+                                    const updatedBal = await StockBalance.findOneAndUpdate(
+                                        { _id: bal._id, productId: new mongoose.Types.ObjectId(String(oldProductId)), quantity: { $gte: takeQty } },
+                                        { $inc: { quantity: -takeQty } },
+                                        { new: true, session }
+                                    );
+                                    if (!updatedBal) {
+                                        throw new Error(`Stock changed concurrently while increasing quantity.`);
+                                    }
                                     remaining -= takeQty;
                                 }
                             } else if (diff < 0) {
                                 const returnQty = Math.abs(diff);
                                 let bal = null;
-                                if (item.expiry) {
-                                    bal = await StockBalance.findOne({
-                                        productId: item.productId,
-                                        expiry: item.expiry
-                                    }).session(session);
+                                if (item.stockBalanceId) {
+                                    bal = await StockBalance.findById(item.stockBalanceId).session(session);
+                                }
+                                if (!bal && item.expiry) {
+                                    bal = await findMatchingStockBalance(item.productId, item.expiry, item.batchNumber, itemLoc, session);
                                 }
                                 if (!bal) {
                                     bal = await StockBalance.findOne({ productId: item.productId }).sort({ createdAt: -1 }).session(session);
                                 }
 
                                 if (bal) {
-                                    bal.quantity = (bal.quantity || 0) + returnQty;
-                                    await bal.save(session ? { session } : {});
+                                    await StockBalance.findByIdAndUpdate(bal._id, { $inc: { quantity: returnQty } }, { session });
                                 } else {
                                     await StockBalance.create(
                                         [{
                                             productId: item.productId,
-                                            expiry: item.expiry || null,
+                                            locationId: itemLoc || null,
+                                            expiry: normalizeExpiryDate(item.expiry),
+                                            batchNumber: item.batchNumber || null,
                                             quantity: returnQty,
                                             purchasingPrice: item.purchasingPrice || 0,
                                             sellingPrice: item.sellingPrice || 0
@@ -1580,9 +1629,10 @@ const stockOutController = {
                             {
                                 $set: {
                                     expiry: item.expiry,
+                                    batchNumber: item.batchNumber || "",
                                     quantityDelta: -newQty,
                                     sellingPrice: item.sellingPrice,
-                                    locationId: header.location || undefined
+                                    locationId: itemLoc || undefined
                                 }
                             },
                             session ? { session } : {}

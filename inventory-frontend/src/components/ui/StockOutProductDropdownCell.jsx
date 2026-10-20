@@ -35,6 +35,10 @@ const StockOutProductDropdownCell = ({ item, stocks, onSelect, cellId }) => {
   // Filter suggestions — same logic as Stockout.jsx stockSuggestions useMemo
   const filteredStocks = stocks
     .filter(s => {
+      // Exclude stocks explicitly assigned to a different location if item has a specific location
+      if (item?.locationId && s.locationId && String(s.locationId) !== String(item.locationId)) {
+        return false;
+      }
       const q = (query || '').trim().toLowerCase();
       if (!q) return true;
       return (
@@ -87,6 +91,11 @@ const StockOutProductDropdownCell = ({ item, stocks, onSelect, cellId }) => {
     onSelect({
       productId: stock.productId,
       stockId: stock.originalStockId || stock._id,
+      stockBalanceId: stock.stockBalanceId || stock._id,
+      stockBalanceIds: stock.stockBalanceIds || (stock.stockBalanceId ? [stock.stockBalanceId] : []),
+      batchNumber: stock.batchNumber || '',
+      groupId: stock.groupId || null,
+      locationId: stock.locationId || null,
       name: stock.productName,
       companyName: stock.companyName || '-',
       unit: stock.unit || '-',

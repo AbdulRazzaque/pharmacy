@@ -188,11 +188,65 @@ function groupStockBalances(balances = [], productDoc = {}) {
 }
 
 /**
+ * Builds a query filter for location compatibility:
+ * - If target locationId is provided, matches batches specifically for that location OR central unassigned warehouse batches (null/unset)
+ * - Excludes batches specifically allocated to a different location
+ */
+function buildLocationFilter(locationId) {
+  if (locationId && mongoose.Types.ObjectId.isValid(locationId)) {
+    const locObjId = new mongoose.Types.ObjectId(String(locationId));
+    return {
+      $or: [
+        { locationId: locObjId },
+        { locationId: null },
+        { locationId: { $exists: false } }
+      ]
+    };
+  }
+  return {
+    $or: [
+      { locationId: null },
+      { locationId: { $exists: false } }
+    ]
+  };
+}
+
+/**
+ * Deterministically sorts eligible StockBalance records:
+ * 1. Exact location match first (prioritize location's own stock)
+ * 2. Central warehouse stock second
+ * 3. Earliest expiry date (FEFO)
+ * 4. First in, first out by creation (FIFO)
+ */
+function sortEligibleBalances(balances = [], targetLocationId = null) {
+  const targetStr = (targetLocationId && mongoose.Types.ObjectId.isValid(targetLocationId))
+    ? String(targetLocationId)
+    : null;
+
+  balances.sort((a, b) => {
+    const aLoc = a.locationId ? String(a.locationId) : null;
+    const bLoc = b.locationId ? String(b.locationId) : null;
+
+    const aIsExact = targetStr && aLoc === targetStr ? 1 : 0;
+    const bIsExact = targetStr && bLoc === targetStr ? 1 : 0;
+    if (aIsExact !== bIsExact) return bIsExact - aIsExact;
+
+    const aExp = a.expiry ? new Date(a.expiry).getTime() : 0;
+    const bExp = b.expiry ? new Date(b.expiry).getTime() : 0;
+    if (aExp !== bExp) return aExp - bExp;
+
+    const aCreated = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const bCreated = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return aCreated - bCreated;
+  });
+}
+
+/**
  * Resolves eligible underlying StockBalance records for a requested stock out item.
  * Supports:
  * - Specific stockBalanceIds array
- * - Group resolution by (productId, expiry)
- * - Single stockBalanceId with same-expiry pooling
+ * - Single stockBalanceId with same-expiry pooling and location compatibility
+ * - Group resolution by (productId, expiry) with location-based filtering
  * - Fallback to FEFO across all batches if unbatched
  */
 async function resolveEligibleBalances({
@@ -212,29 +266,40 @@ async function resolveEligibleBalances({
 
   // 1. If explicit stockBalanceIds array provided
   if (Array.isArray(stockBalanceIds) && stockBalanceIds.length > 0) {
-    const validIds = stockBalanceIds.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(String(id)));
+    const validIds = stockBalanceIds
+      .filter(id => mongoose.Types.ObjectId.isValid(id))
+      .map(id => new mongoose.Types.ObjectId(String(id)));
     if (validIds.length > 0) {
-      let q = StockBalance.find({
+      const qFilter = {
         _id: { $in: validIds },
         productId: pId,
         quantity: { $gt: 0 }
-      }).sort({ expiry: 1, createdAt: 1 });
+      };
+      if (locationId && mongoose.Types.ObjectId.isValid(locationId)) {
+        Object.assign(qFilter, buildLocationFilter(locationId));
+      }
+      let q = StockBalance.find(qFilter);
       if (session) q = q.session(session);
       eligibleBalances = await q;
+      sortEligibleBalances(eligibleBalances, locationId);
     }
   }
 
   // 2. If single stockBalanceId provided
   if (eligibleBalances.length === 0 && stockBalanceId && mongoose.Types.ObjectId.isValid(stockBalanceId)) {
-    let q = StockBalance.findOne({
+    const balFilter = {
       _id: new mongoose.Types.ObjectId(String(stockBalanceId)),
       productId: pId
-    });
+    };
+    if (locationId && mongoose.Types.ObjectId.isValid(locationId)) {
+      Object.assign(balFilter, buildLocationFilter(locationId));
+    }
+    let q = StockBalance.findOne(balFilter);
     if (session) q = q.session(session);
     const primaryBal = await q;
 
     if (primaryBal) {
-      // Find all sibling balances sharing the exact same normalized calendar expiry (and location if present)
+      // Find all sibling balances sharing the exact same normalized calendar expiry (and compatible location)
       const normExp = normalizeExpiryDate(primaryBal.expiry || expiry);
       const filter = {
         productId: pId,
@@ -243,11 +308,14 @@ async function resolveEligibleBalances({
       };
       if (primaryBal.locationId) {
         filter.locationId = primaryBal.locationId;
+      } else if (locationId && mongoose.Types.ObjectId.isValid(locationId)) {
+        Object.assign(filter, buildLocationFilter(locationId));
       }
 
-      let siblingQuery = StockBalance.find(filter).sort({ createdAt: 1 });
+      let siblingQuery = StockBalance.find(filter);
       if (session) siblingQuery = siblingQuery.session(session);
       eligibleBalances = await siblingQuery;
+      sortEligibleBalances(eligibleBalances, locationId || primaryBal.locationId);
     }
   }
 
@@ -260,12 +328,13 @@ async function resolveEligibleBalances({
       quantity: { $gt: 0 }
     };
     if (locationId && mongoose.Types.ObjectId.isValid(locationId)) {
-      filter.locationId = new mongoose.Types.ObjectId(String(locationId));
+      Object.assign(filter, buildLocationFilter(locationId));
     }
 
-    let q = StockBalance.find(filter).sort({ createdAt: 1 });
+    let q = StockBalance.find(filter);
     if (session) q = q.session(session);
     eligibleBalances = await q;
+    sortEligibleBalances(eligibleBalances, locationId);
   }
 
   // 4. Fallback: FEFO across all available batches for this product
@@ -275,11 +344,12 @@ async function resolveEligibleBalances({
       quantity: { $gt: 0 }
     };
     if (locationId && mongoose.Types.ObjectId.isValid(locationId)) {
-      filter.locationId = new mongoose.Types.ObjectId(String(locationId));
+      Object.assign(filter, buildLocationFilter(locationId));
     }
-    let q = StockBalance.find(filter).sort({ expiry: 1, createdAt: 1 });
+    let q = StockBalance.find(filter);
     if (session) q = q.session(session);
     eligibleBalances = await q;
+    sortEligibleBalances(eligibleBalances, locationId);
   }
 
   const totalAvailable = eligibleBalances.reduce((sum, b) => sum + (Number(b.quantity) || 0), 0);
@@ -296,5 +366,7 @@ module.exports = {
   buildExpiryDateRange,
   buildLogicalGroupKey,
   groupStockBalances,
-  resolveEligibleBalances
+  resolveEligibleBalances,
+  buildLocationFilter,
+  sortEligibleBalances
 };

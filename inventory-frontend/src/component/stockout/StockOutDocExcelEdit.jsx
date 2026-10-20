@@ -142,14 +142,17 @@ const StockOutDocExcelEdit = () => {
               const productId = String(stock.product?._id || stock.product || stock._id);
               const productName = stock.name || stock.product?.name || 'Unknown';
               const expiryDate = expiryItem.expiry ? moment(expiryItem.expiry).format('YYYY-MM-DD') : 'no-expiry';
-              const stockBalId = expiryItem.stockBalanceId || expiryItem._id;
-              const mapKey = stockBalId ? String(stockBalId) : `${productId}_${expiryDate}_${expiryItem.batchNumber || ''}`;
+              const stockBalId = expiryItem.stockBalanceId || expiryItem.primaryStockBalanceId || expiryItem._id;
+              const mapKey = expiryItem.groupId || (stockBalId ? String(stockBalId) : `${productId}_${expiryDate}_${expiryItem.batchNumber || ''}`);
 
               const productPrice = Number(stock.product?.sellingPrice ?? stock.sellingPrice ?? 0);
               const effectivePrice = productPrice > 0 ? productPrice : (expiryItem.sellingPrice ?? 0);
               stockMap.set(mapKey, {
                 _id: mapKey,
                 stockBalanceId: stockBalId,
+                stockBalanceIds: expiryItem.stockBalanceIds || (stockBalId ? [stockBalId] : []),
+                groupId: expiryItem.groupId || mapKey,
+                locationId: expiryItem.locationId || null,
                 batchNumber: expiryItem.batchNumber || '',
                 originalStockId: stock._id,
                 productName,
@@ -252,6 +255,10 @@ const StockOutDocExcelEdit = () => {
             companyName: resolvedCompanyName,
             unit: item.unit || item.productId?.unit || item.product?.unit || '-',
             productId: itemPId,
+            stockBalanceId: item.stockBalanceId?._id || item.stockBalanceId || matchingStock?.stockBalanceId || null,
+            stockBalanceIds: item.stockBalanceIds || matchingStock?.stockBalanceIds || [],
+            batchNumber: item.batchNumber || matchingStock?.batchNumber || '',
+            groupId: item.groupId || matchingStock?.groupId || null,
             expiry: itemExpiry,
             quantity: currentItemQty,
             sellingPrice: item.sellingPrice || 0,
@@ -285,7 +292,18 @@ const StockOutDocExcelEdit = () => {
       const sPId = String(s.productId?._id || s.productId || '');
       const sExpiry = s.expiry ? moment(s.expiry).format('YYYY-MM-DD') : '';
       const expiryMatch = (!sExpiry && !normExpiry) || (sExpiry === normExpiry);
-      return sPId === pId && expiryMatch;
+      const locMatch = locationId && s.locationId && String(s.locationId) === String(locationId);
+      return sPId === pId && expiryMatch && locMatch;
+    }) || stocks.find(s => {
+      const sPId = String(s.productId?._id || s.productId || '');
+      const sExpiry = s.expiry ? moment(s.expiry).format('YYYY-MM-DD') : '';
+      const expiryMatch = (!sExpiry && !normExpiry) || (sExpiry === normExpiry);
+      const isCentral = !s.locationId;
+      return sPId === pId && expiryMatch && isCentral;
+    }) || stocks.find(s => {
+      const sPId = String(s.productId?._id || s.productId || '');
+      const sExpiry = s.expiry ? moment(s.expiry).format('YYYY-MM-DD') : '';
+      return sPId === pId && ((!sExpiry && !normExpiry) || (sExpiry === normExpiry));
     });
 
     const remainingStockQty = matchingStock ? Number(matchingStock.quantity || 0) : 0;
@@ -539,7 +557,9 @@ const StockOutDocExcelEdit = () => {
     updated[targetIdx].productId = stockEntry.productId;
     updated[targetIdx].stockId = stockEntry.stockId;   // needed by bulkUpdate to deduct correct batch
     updated[targetIdx].stockBalanceId = stockEntry.stockBalanceId;
+    updated[targetIdx].stockBalanceIds = stockEntry.stockBalanceIds || (stockEntry.stockBalanceId ? [stockEntry.stockBalanceId] : []);
     updated[targetIdx].batchNumber = stockEntry.batchNumber || '';
+    updated[targetIdx].groupId = stockEntry.groupId || null;
     updated[targetIdx].name = stockEntry.name;
     updated[targetIdx].companyName = stockEntry.companyName || '-';
     updated[targetIdx].unit = stockEntry.unit || '-';
@@ -731,6 +751,10 @@ const StockOutDocExcelEdit = () => {
       companyName: '-',
       unit: '-',
       productId: '',
+      stockBalanceId: null,
+      stockBalanceIds: [],
+      batchNumber: '',
+      groupId: null,
       expiry: '',
       quantity: 0,
       sellingPrice: 0,
