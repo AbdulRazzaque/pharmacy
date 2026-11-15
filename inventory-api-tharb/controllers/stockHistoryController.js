@@ -97,25 +97,30 @@ class StockHistoryController {
                 .sort({ date: -1 })
                 .lean();
 
-            const rows = txns.map(t => ({
-                productId: t.productId?._id,
-                productName: t.productId?.name,
-                productSlug: t.productId?.slug,
-                companyName: t.productId?.companyName,
-                action: t.transactionType,
-                quantity: t.quantityDelta,
-                previousTotal: t.previousBalance,
-                newTotal: t.newBalance,
-                expiry: t.expiry,
-                batchNumber: t.batchNumber,
-                price: t.sellingPrice || t.unitCost || 0,
-                transactionType: t.quantityDelta >= 0 ? 'IN' : 'OUT',
-                remarks: t.remarks,
-                date: t.date,
-                docNo: t.docNo,
-                performedBy: t.createdBy?.userName,
-                performedByRole: t.createdBy?.role
-            }));
+            const rows = txns.map(t => {
+                const isOut = t.transactionType === "STOCK_OUT" || (t.transactionType === "STOCK_ADJUSTMENT" && t.quantityDelta < 0);
+                return {
+                    productId: t.productId?._id,
+                    productName: t.productId?.name,
+                    productSlug: t.productId?.slug,
+                    companyName: t.productId?.companyName,
+                    action: t.transactionType === "STOCK_IN" ? "stockIn" : t.transactionType === "STOCK_OUT" ? "stockOut" : "adjustment",
+                    rawAction: t.transactionType,
+                    quantity: t.quantityDelta,
+                    quantityDelta: t.quantityDelta,
+                    previousTotal: t.previousBalance,
+                    newTotal: t.newBalance,
+                    expiry: t.expiry,
+                    batchNumber: t.batchNumber,
+                    price: t.sellingPrice || t.unitCost || 0,
+                    transactionType: isOut ? 'OUT' : 'IN',
+                    remarks: t.remarks,
+                    date: t.date || t.createdAt,
+                    docNo: t.docNo,
+                    performedBy: t.createdBy?.userName,
+                    performedByRole: t.createdBy?.role
+                };
+            });
 
             return res.status(200).send({
                 msg: "success",

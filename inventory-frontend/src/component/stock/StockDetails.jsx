@@ -199,9 +199,12 @@ const StockDetails = () => {
         if (dayMovements.length > 0) {
           dayMovements.forEach((m) => {
             const qty = Number(m.quantity || 0);
-            if (m.action === 'stockIn') stockIn += Math.abs(qty);
-            if (m.action === 'stockOut') stockOut += Math.abs(qty);
-            if (m.action === 'adjustment') stockAdjustment += qty;
+            const act = (m.action || m.rawAction || '').toString().toLowerCase();
+            if (act === 'stockin' || act === 'stock_in' || act === 'in') stockIn += Math.abs(qty);
+            else if (act === 'stockout' || act === 'stock_out' || act === 'out') stockOut += Math.abs(qty);
+            else if (act === 'adjustment' || act === 'stock_adjustment' || act === 'adj') stockAdjustment += qty;
+            else if (qty >= 0) stockIn += qty;
+            else stockOut += Math.abs(qty);
           });
 
           const latestMovement = dayMovements[dayMovements.length - 1];

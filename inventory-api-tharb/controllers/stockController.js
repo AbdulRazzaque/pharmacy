@@ -84,7 +84,7 @@ class stockController {
             const transactions = await InventoryTransaction.find({ productId })
                 .populate("locationId", "name doctorName trainerName")
                 .populate("createdBy", "userName role")
-                .sort({ createdAt: 1 })
+                .sort({ date: 1, createdAt: 1 })
                 .lean();
 
             const stockin = [];
@@ -93,10 +93,13 @@ class stockController {
             const withType = [];
 
             transactions.forEach(t => {
+                const isOut = t.transactionType === "STOCK_OUT" || (t.transactionType === "STOCK_ADJUSTMENT" && t.quantityDelta < 0);
                 const itemObj = {
                     _id: t._id,
                     docNo: t.docNo,
                     type: t.transactionType === "STOCK_IN" ? "in" : t.transactionType === "STOCK_OUT" ? "out" : "adjustment",
+                    transactionType: isOut ? "OUT" : "IN",
+                    rawTransactionType: t.transactionType,
                     productId: product,
                     name: productName,
                     quantity: Math.abs(t.quantityDelta),
@@ -105,6 +108,7 @@ class stockController {
                     previousQuantity: t.previousBalance,
                     newQuantity: t.newBalance,
                     runningBalance: t.newBalance,
+                    date: t.date || t.createdAt,
                     expiry: t.expiry,
                     batchNumber: t.batchNumber,
                     price: t.sellingPrice || t.unitCost || 0,

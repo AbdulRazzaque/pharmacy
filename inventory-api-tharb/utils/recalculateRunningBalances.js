@@ -93,6 +93,15 @@ const recalculateRunningBalances = async (productId, session = null) => {
       return bBatch === item.batchNumber && bExpKey === targetExpKey && !matchedBalanceIds.has(String(b._id));
     });
 
+    if (!existingBal) {
+      existingBal = existingBalances.find(b => {
+        const bExp = normalizeExpiryDate(b.expiry);
+        const bExpKey = bExp ? bExp.toISOString().slice(0, 10) : 'no-expiry';
+        const targetExpKey = item.expiry ? item.expiry.toISOString().slice(0, 10) : 'no-expiry';
+        return bExpKey === targetExpKey && !matchedBalanceIds.has(String(b._id));
+      });
+    }
+
     if (existingBal) {
       matchedBalanceIds.add(String(existingBal._id));
       existingBal.quantity = Math.max(0, item.quantity);

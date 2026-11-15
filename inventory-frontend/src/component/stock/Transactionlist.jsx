@@ -92,89 +92,147 @@ const Transactionlist = () => {
     setTimeout(() => setAlert({ show: false, message: '', type: '' }), 3000);
   };
 
-  const normalizeTransaction = (item) => ({
-    ...item,
-    date: item.date || item.createdAt,
-    transactionType: item.transactionType || (item.type === 'out' ? 'OUT' : item.type === 'in' ? 'IN' : (Number(item.quantityDelta ?? item.quantity ?? 0) >= 0 ? 'IN' : 'OUT')),
-    batchNumber: item.batchNumber || item.expiryBatchId || '',
-    userName: item.createdBy?.userName || item.performedBy?.userName || item.performedBy || item.createdByRole || item.performedByRole || '',
-    remarks: item.remarks || item.reason || item.note || '',
-    totalValue: Math.abs(item.quantity || item.quantityDelta || 0) * ((item.type === 'in' ? item.purchasingPrice : item.sellingPrice) ?? 0),
-    supplierName: item.supplier?.name || item.supplierName || '',
-    supplierLocation: item.supplier?.location || '',
-    locationName: item.location?.name || item.locationName || '',
-    doctorName: item.doctorName || item.location?.doctorName || '',
-    trainerName: item.trainerName || item.location?.trainerName || '',
-    unit: item.unit || item.productId?.unit || '',
-    accountName: item.type === 'in'
-      ? (item.supplier?.name || item.supplierName || '')
-      : item.type === 'out'
-        ? (item.location?.name || item.locationName || '')
-        : (item.reason || item.note || 'Stock Adjustment')
-  });
+  const normalizeTransaction = (item) => {
+    const rawDelta = (item.quantityDelta !== undefined && item.quantityDelta !== null && !isNaN(Number(item.quantityDelta)))
+      ? Number(item.quantityDelta)
+      : (item.type === 'out' || item.transactionType === 'OUT' ? -Math.abs(Number(item.quantity || 0)) : Math.abs(Number(item.quantity || 0)));
+    const isOut = rawDelta < 0 || item.transactionType === 'OUT' || item.type === 'out';
+    const computedType = item.type === 'adjustment' || item.rawTransactionType === 'STOCK_ADJUSTMENT'
+      ? 'adjustment'
+      : (isOut ? 'out' : 'in');
 
-  const getAllTransactions = () => {
-    let allTransactions = transactions.merged && transactions.merged.length > 0
+    return {
+      ...item,
+      type: computedType,
+      rawTransactionType: item.rawTransactionType || (item.type === 'adjustment' ? 'STOCK_ADJUSTMENT' : item.type === 'in' ? 'STOCK_IN' : 'STOCK_OUT'),
+      date: item.date || item.createdAt,
+      transactionType: isOut ? 'OUT' : 'IN',
+      quantityDelta: rawDelta,
+      quantity: Math.abs(rawDelta),
+      batchNumber: item.batchNumber || item.expiryBatchId || '',
+      userName: item.createdBy?.userName || item.performedBy?.userName || item.performedBy || item.createdByRole || item.performedByRole || '',
+      remarks: item.remarks || item.reason || item.note || '',
+      totalValue: Math.abs(rawDelta) * ((computedType === 'in' ? item.purchasingPrice : item.sellingPrice) ?? 0),
+      supplierName: item.supplier?.name || item.supplierName || '',
+      supplierLocation: item.supplier?.location || '',
+      locationName: item.location?.name || item.locationName || '',
+      doctorName: item.doctorName || item.location?.doctorName || '',
+      trainerName: item.trainerName || item.location?.trainerName || '',
+      unit: item.unit || item.productId?.unit || '',
+      accountName: computedType === 'in'
+        ? (item.supplier?.name || item.supplierName || 'Stock In')
+        : computedType === 'out'
+          ? (item.location?.name || item.locationName || 'Delivery Note')
+          : (item.location?.name || item.locationName || item.remarks || item.reason || item.note || 'Stock Adjustment')
+    };
+  };
+
+  const getTransactionDelta = (t) => {
+    if (t.quantityDelta !== undefined && t.quantityDelta !== null && !isNaN(Number(t.quantityDelta))) {
+      return Number(t.quantityDelta);
+    }
+    const qty = Math.abs(Number(t.quantity || 0));
+    if (t.transactionType === 'OUT' || t.type === 'out') {
+      return -qty;
+    }
+    return qty;
+  };
+
+  const getTransactionId = (t) => t._id != null ? String(t._id) : `${t.type}-${t.docNo}-${moment(t.date).valueOf()}-${t.quantity || t.quantityDelta || 0}-${t.supplierName || ''}-${t.locationName || ''}`;
+  const getDocType = (t) => t.type === 'in' ? 'Stock Receipt' : t.type === 'out' ? 'Delivery Note' : 'Stock Adjustment';
+  const getStoredRunningBalance = (t) => {
+    if (t.runningBalance != null) return Number(t.runningBalance);
+    if (t.newQuantity != null) return Number(t.newQuantity);
+    if (t.prevQuantity != null) return Number(t.prevQuantity) + getTransactionDelta(t);
+    if (t.previousQuantity != null) return Number(t.previousQuantity) + getTransactionDelta(t);
+    return null;
+  };
+
+  // Full list (no filter) — sorted chronologically by date asc, createdAt asc, _id asc
+  const getFullListByDate = () => {
+    const list = transactions.merged && transactions.merged.length > 0
       ? transactions.merged.map(normalizeTransaction)
       : [
-      ...transactions.stockin.map(item => ({
-        ...item,
-        type: 'in',
-        date: item.date || item.createdAt,
-        totalValue: (item.quantity || 0) * (item.purchasingPrice ?? 0),
-        supplierName: item.supplier?.name || item.supplierName || '',
-        supplierLocation: item.supplier?.location || '',
-        unit: item.unit || item.productId?.unit || ''
-      })),
-      ...transactions.stockout.map(item => ({
-        ...item,
-        type: 'out',
-        date: item.date || item.createdAt,
-        totalValue: (item.quantity || 0) * (item.sellingPrice ?? 0),
-        locationName: item.location?.name || '',
-        doctorName: item.doctorName || item.location?.doctorName || '',
-        trainerName: item.trainerName || item.location?.trainerName || '',
-          unit: item.unit || item.productId?.unit || ''
-      }))
-    ];
-    
+          ...transactions.stockin.map(item => normalizeTransaction({ ...item, type: 'in' })),
+          ...transactions.stockout.map(item => normalizeTransaction({ ...item, type: 'out' })),
+          ...(transactions.adjustments || []).map(item => normalizeTransaction({ ...item, type: 'adjustment' }))
+        ];
+
+    return list.slice().sort((a, b) => {
+      const dateA = new Date(a.date || a.createdAt || 0).getTime();
+      const dateB = new Date(b.date || b.createdAt || 0).getTime();
+      if (dateA !== dateB) return dateA - dateB;
+
+      const createdA = new Date(a.createdAt || 0).getTime();
+      const createdB = new Date(b.createdAt || 0).getTime();
+      if (createdA !== createdB) return createdA - createdB;
+
+      return String(a._id || '').localeCompare(String(b._id || ''));
+    });
+  };
+
+  const buildBalanceMap = (list) => {
+    let balance = 0;
+    const map = new Map();
+    list.forEach((t) => {
+      const delta = getTransactionDelta(t);
+      balance += delta;
+      const rowBalance = (t.runningBalance != null && !isNaN(Number(t.runningBalance)))
+        ? Number(t.runningBalance)
+        : balance;
+      map.set(getTransactionId(t), rowBalance);
+    });
+    return map;
+  };
+
+  // Running balance always calculated from FULL chronological ledger
+  const fullByDateAsc = getFullListByDate();
+  const balanceMap = buildBalanceMap(fullByDateAsc);
+
+  const getAllTransactions = () => {
+    let all = fullByDateAsc.slice();
+
     // Apply filters
     if (filterType !== 'all') {
-      allTransactions = allTransactions.filter(t => t.type === filterType);
+      if (filterType === 'in') {
+        all = all.filter(t => t.type === 'in' || t.transactionType === 'IN' || getTransactionDelta(t) > 0);
+      } else if (filterType === 'out') {
+        all = all.filter(t => t.type === 'out' || t.transactionType === 'OUT' || getTransactionDelta(t) < 0);
+      } else if (filterType === 'adjustment') {
+        all = all.filter(t => t.type === 'adjustment' || t.rawTransactionType === 'STOCK_ADJUSTMENT');
+      }
     }
-    
+
     // Apply date range filter
     if (dateRange.start) {
-      allTransactions = allTransactions.filter(t => 
-        moment(t.date).isSameOrAfter(moment(dateRange.start), 'day')
-      );
+      all = all.filter(t => moment(t.date).isSameOrAfter(moment(dateRange.start), 'day'));
     }
     if (dateRange.end) {
-      allTransactions = allTransactions.filter(t => 
-        moment(t.date).isSameOrBefore(moment(dateRange.end), 'day')
-      );
+      all = all.filter(t => moment(t.date).isSameOrBefore(moment(dateRange.end), 'day'));
     }
-    
+
     // Apply search filter
     if (searchQuery) {
-      allTransactions = allTransactions.filter(t => {
-        const search = searchQuery.toLowerCase();
+      const search = searchQuery.toLowerCase();
+      all = all.filter(t => {
         return (
           (t.docNo || '').toString().toLowerCase().includes(search) ||
+          (t.remarks || '').toLowerCase().includes(search) ||
           (t.reason || '').toLowerCase().includes(search) ||
           (t.note || '').toLowerCase().includes(search) ||
           (t.supplierName || '').toLowerCase().includes(search) ||
           (t.locationName || '').toLowerCase().includes(search) ||
           (t.doctorName || '').toLowerCase().includes(search) ||
-          (t.trainerName || '').toLowerCase().includes(search)
+          (t.trainerName || '').toLowerCase().includes(search) ||
+          (t.accountName || '').toLowerCase().includes(search)
         );
       });
     }
-    
-    allTransactions.sort((a, b) => {
+
+    all.sort((a, b) => {
       let comparison = 0;
       switch (sortBy) {
-        case 'date':
+        case 'date': {
           const dateA = new Date(a.date || a.createdAt || 0).getTime();
           const dateB = new Date(b.date || b.createdAt || 0).getTime();
           if (dateA !== dateB) {
@@ -189,56 +247,40 @@ const Transactionlist = () => {
             }
           }
           break;
+        }
         case 'quantity':
           comparison = (a.quantity || 0) - (b.quantity || 0);
           break;
         case 'value':
-          comparison = a.totalValue - b.totalValue;
+          comparison = (a.totalValue || 0) - (b.totalValue || 0);
           break;
-        default:
-          const fallbackDateA = new Date(a.date || a.createdAt || 0).getTime();
-          const fallbackDateB = new Date(b.date || b.createdAt || 0).getTime();
-          if (fallbackDateA !== fallbackDateB) {
-            comparison = fallbackDateA - fallbackDateB;
-          } else {
-            const createdA = new Date(a.createdAt || 0).getTime();
-            const createdB = new Date(b.createdAt || 0).getTime();
-            if (createdA !== createdB) {
-              comparison = createdA - createdB;
-            } else {
-              comparison = String(a._id || '').localeCompare(String(b._id || ''));
-            }
-          }
+        default: {
+          const dateA = new Date(a.date || a.createdAt || 0).getTime();
+          const dateB = new Date(b.date || b.createdAt || 0).getTime();
+          comparison = dateA - dateB;
+        }
       }
       return sortOrder === 'asc' ? comparison : -comparison;
     });
-    
-    return allTransactions;
+
+    return all;
   };
 
   const getStockInTotal = () => {
-    return transactions.stockin.reduce((sum, item) => sum + (item.quantity || 0), 0);
+    return fullByDateAsc.reduce((sum, item) => {
+      const delta = getTransactionDelta(item);
+      return delta > 0 ? sum + delta : sum;
+    }, 0);
   };
 
   const getStockOutTotal = () => {
-    return transactions.stockout.reduce((sum, item) => sum + (item.quantity || 0), 0);
+    return fullByDateAsc.reduce((sum, item) => {
+      const delta = getTransactionDelta(item);
+      return delta < 0 ? sum + Math.abs(delta) : sum;
+    }, 0);
   };
 
-  const getTransactionDelta = (t) => {
-    const quantity = Number(t.quantity ?? t.quantityDelta ?? 0);
-    switch (t.type) {
-      case 'in':
-        return Math.abs(quantity);
-      case 'out':
-        return -Math.abs(quantity);
-      case 'adjustment':
-        return quantity;
-      default:
-        return quantity;
-    }
-  };
-
-  const getCurrentStock = () => currentStockFromApi ?? fullByDateAsc.reduce((sum, item) => sum + getTransactionDelta(item), 0);
+  const getCurrentStock = () => currentStockFromApi ?? (fullByDateAsc.length > 0 ? (balanceMap.get(getTransactionId(fullByDateAsc[fullByDateAsc.length - 1])) ?? (getStockInTotal() - getStockOutTotal())) : 0);
 
   const handleViewDetails = (transaction) => {
     if (transaction.type === 'in') {
@@ -253,30 +295,41 @@ const Transactionlist = () => {
   };
 
   const getTotalValue = () => {
-    return allTransactions.reduce((sum, t) => sum + t.totalValue, 0);
+    return allTransactions.reduce((sum, t) => sum + (t.totalValue || 0), 0);
   };
+
+  const allTransactions = getAllTransactions();
+
+  // Display list (filtered/sorted) — each row's running balance from full chronological ledger map
+  const transactionsWithBalance = allTransactions.map((t) => ({
+    ...t,
+    runningBalance: balanceMap.get(getTransactionId(t)) ?? getStoredRunningBalance(t) ?? 0,
+  }));
 
   const exportToExcel = () => {
     const listToExport = transactionsWithBalance.length > 0 ? transactionsWithBalance : fullByDateAsc.map((t) => ({
       ...t,
       runningBalance: balanceMap.get(getTransactionId(t)) ?? getStoredRunningBalance(t) ?? 0,
     }));
-    const exportData = listToExport.map((item, index) => ({
-      'SI No': index + 1,
-      'Doc Type': getDocType(item),
-      'Doc Code': item.docNo || '',
-      'Date & Time': moment(item.date).format('DD/MM/YYYY hh:mm A'),
-      'Account Name': item.accountName || '',
-      'Batch Number': item.batchNumber || '',
-      'Expiry Date': item.expiry ? moment(item.expiry).format('DD/MM/YYYY') : '',
-      'Transaction Type': item.transactionType || (getTransactionDelta(item) >= 0 ? 'IN' : 'OUT'),
-      'Receipt': getTransactionDelta(item) > 0 ? Math.abs(getTransactionDelta(item)) : '',
-      'Issue': getTransactionDelta(item) < 0 ? Math.abs(getTransactionDelta(item)) : '',
-      'Current Stock Balance': item.runningBalance ?? '',
-      'User': item.userName || '',
-      'Reference/Remarks': item.remarks || '',
-      'Rate': (item.type === 'in' ? (item.purchasingPrice ?? 0) : (item.sellingPrice ?? 0)).toFixed(2),
-    }));
+    const exportData = listToExport.map((item, index) => {
+      const delta = getTransactionDelta(item);
+      return {
+        'SI No': index + 1,
+        'Doc Type': getDocType(item),
+        'Doc Code': item.docNo || '',
+        'Date & Time': moment(item.date).format('DD/MM/YYYY hh:mm A'),
+        'Account Name': item.accountName || '',
+        'Batch Number': item.batchNumber || '',
+        'Expiry Date': item.expiry ? moment(item.expiry).format('DD/MM/YYYY') : '',
+        'Transaction Type': item.transactionType || (delta >= 0 ? 'IN' : 'OUT'),
+        'Receipt': delta > 0 ? Math.abs(delta) : '',
+        'Issue': delta < 0 ? Math.abs(delta) : '',
+        'Current Stock Balance': item.runningBalance ?? '',
+        'User': item.userName || '',
+        'Reference/Remarks': item.remarks || '',
+        'Rate': (item.type === 'in' ? (item.purchasingPrice ?? 0) : (item.sellingPrice ?? 0)).toFixed(2),
+      };
+    });
 
     const ws = XLSX.utils.json_to_sheet(exportData);
     const wb = XLSX.utils.book_new();
@@ -286,73 +339,6 @@ const Transactionlist = () => {
     saveAs(dataBlob, `${productName || slug}-transactions.xlsx`);
     showAlert('Excel file exported successfully!', 'success');
   };
-
-  // Full list (no filter) — running balance ke liye; order backend merged list ya createdAt se
-  const getFullListByDate = () => {
-    if (transactions.merged && transactions.merged.length > 0) {
-      return transactions.merged.map(normalizeTransaction);
-    }
-    const full = [
-      ...transactions.stockin.map(item => ({
-        ...item,
-        type: 'in',
-        date: item.date || item.createdAt,
-        totalValue: (item.quantity || 0) * (item.purchasingPrice ?? 0),
-        supplierName: item.supplier?.name || item.supplierName || '',
-        unit: item.unit || item.productId?.unit || ''
-      })),
-      ...transactions.stockout.map(item => ({
-        ...item,
-        type: 'out',
-        date: item.date || item.createdAt,
-        totalValue: (item.quantity || 0) * (item.sellingPrice ?? 0),
-        locationName: item.location?.name || '',
-        unit: item.unit || item.productId?.unit || ''
-      }))
-    ];
-    return full.sort((a, b) => {
-      const dateA = new Date(a.date || a.createdAt || 0).getTime();
-      const dateB = new Date(b.date || b.createdAt || 0).getTime();
-      if (dateA !== dateB) return dateA - dateB;
-
-      const createdA = new Date(a.createdAt || 0).getTime();
-      const createdB = new Date(b.createdAt || 0).getTime();
-      if (createdA !== createdB) return createdA - createdB;
-
-      return String(a._id || '').localeCompare(String(b._id || ''));
-    });
-  };
-
-  const allTransactions = getAllTransactions();
-
-  const getTransactionId = (t) => t._id != null ? String(t._id) : `${t.type}-${t.docNo}-${moment(t.date).valueOf()}-${t.quantity || t.quantityDelta || 0}-${t.supplierName || ''}-${t.locationName || ''}`;
-  const getDocType = (t) => t.type === 'in' ? 'Stock Receipt' : t.type === 'out' ? 'Delivery Note' : 'Stock Adjustment';
-  const getStoredRunningBalance = (t) => {
-    if (t.runningBalance != null) return Number(t.runningBalance);
-    if (t.newQuantity != null) return Number(t.newQuantity);
-    if (t.prevQuantity != null) return Number(t.prevQuantity) + getTransactionDelta(t);
-    if (t.previousQuantity != null) return Number(t.previousQuantity) + getTransactionDelta(t);
-    return null;
-  };
-  const buildBalanceMap = (list) => {
-    let balance = 0;
-    const map = new Map();
-    list.forEach((t) => {
-      balance += getTransactionDelta(t);
-      map.set(getTransactionId(t), balance);
-    });
-    return map;
-  };
-
-  // Running balance hamesha FULL list se (date asc) — in/out/adjustment ke baad stock sahi update
-  const fullByDateAsc = getFullListByDate();
-  const balanceMap = buildBalanceMap(fullByDateAsc);
-
-  // Display list (filtered/sorted) — har row ka running balance full list wale map se
-  const transactionsWithBalance = allTransactions.map((t) => ({
-    ...t,
-    runningBalance: balanceMap.get(getTransactionId(t)) ?? getStoredRunningBalance(t) ?? 0,
-  }));
 
   const formatNum = (n) => (n != null ? Number(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : '-');
 

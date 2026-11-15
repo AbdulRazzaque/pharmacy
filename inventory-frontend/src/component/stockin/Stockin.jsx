@@ -583,11 +583,10 @@ const Stockin = () => {
                             key={p._id}
                             data-stockin-sug-idx={idx}
                             onClick={() => handleSelectProduct(p)}
-                            className={`px-3.5 py-2.5 cursor-pointer flex items-center justify-between gap-3 border-l-4 transition-colors ${
-                              active
-                                ? 'bg-[var(--ph-navy)]/10 dark:bg-[var(--ph-navy)]/25 border-[var(--ph-navy)]'
-                                : 'border-transparent hover:bg-[var(--ph-surface-2)]'
-                            }`}
+                            className={`px-3.5 py-2.5 cursor-pointer flex items-center justify-between gap-3 border-l-4 transition-colors ${active
+                              ? 'bg-[var(--ph-navy)]/10 dark:bg-[var(--ph-navy)]/25 border-[var(--ph-navy)]'
+                              : 'border-transparent hover:bg-[var(--ph-surface-2)]'
+                              }`}
                           >
                             <div className="min-w-0 flex-1">
                               <div className="font-semibold text-xs sm:text-sm text-[var(--ph-text)] whitespace-normal leading-snug">

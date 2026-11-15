@@ -4,6 +4,10 @@ const stockAdjustmentItemSchema = new mongoose.Schema(
   {
     stockAdjustmentId: { type: mongoose.Types.ObjectId, ref: "StockAdjustmentHeader", required: true },
     productId: { type: mongoose.Types.ObjectId, ref: "Product", required: true },
+    productName: { type: String, default: "" },
+    companyName: { type: String, default: "" },
+    type: { type: String, default: "" },
+    unit: { type: String, default: "" },
     expiry: { type: Date, default: null },
     batchNumber: { type: String, default: "" },
     price: { type: Number, default: 0 },

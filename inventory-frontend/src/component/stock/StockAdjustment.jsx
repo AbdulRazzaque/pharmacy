@@ -43,43 +43,185 @@ const emptyRow = () => ({
 
 const IMPORT_CHUNK = 500;
 const FIELD_ORDER  = ['product', 'expiry', 'qtyIn', 'qtyOut', 'price', 'remarks'];
-const MAX_SUGS     = 25;
+const MAX_SUGS = 40;
 
 /* ─────────────────────────────────────────────────────────────────────────────
-   FUZZY SEARCH  (barcode · SKU · company · fuzzy char-order, < 1ms / 20k items)
+   FUZZY SEARCH — Expiry-Wise Inventory Suggestions
+   Expands products into distinct selectable suggestions per expiry date.
 ───────────────────────────────────────────────────────────────────────────── */
 function fuzzySearch(products, stockMap, query) {
   const q = (query || '').trim().toLowerCase();
-  if (!q) {
-    return products.slice(0, MAX_SUGS).map(p => ({
-      ...p, _stock: stockMap.get(String(p._id))?.totalQuantity ?? 0, _score: 0,
-    }));
-  }
-  const scored = [];
+
+  const productScores = [];
   for (let i = 0; i < products.length; i++) {
-    const p       = products[i];
-    const name    = (p.name || p.productName || '').toLowerCase();
+    const p = products[i];
+    const pid = String(p._id);
+    const stock = stockMap.get(pid);
+    const name = (p.name || p.productName || '').toLowerCase();
     const company = (p.companyName || '').toLowerCase();
     const barcode = (p.barcode || '').toLowerCase();
-    const sku     = (p.sku    || '').toLowerCase();
+    const sku = (p.sku || '').toLowerCase();
+    const expArray = stock?.expiryArray || [];
+
     let score = 0;
-    if      (name.startsWith(q))    score = 100;
-    else if (name.includes(q))      score = 80;
-    else if (barcode === q)         score = 90;
-    else if (sku === q)             score = 85;
-    else if (company.startsWith(q)) score = 60;
-    else if (company.includes(q))   score = 50;
-    else {
-      let qi = 0;
-      for (let ci = 0; ci < name.length && qi < q.length; ci++) {
-        if (name[ci] === q[qi]) qi++;
+    if (!q) {
+      score = 1;
+    } else if (name === q) {
+      score = 120;
+    } else if (name.startsWith(q)) {
+      score = 100;
+    } else if (name.includes(q)) {
+      score = 80;
+    } else if (barcode === q) {
+      score = 90;
+    } else if (sku === q) {
+      score = 85;
+    } else if (company.startsWith(q)) {
+      score = 60;
+    } else if (company.includes(q)) {
+      score = 50;
+    } else {
+      // Check if query matches any expiry formatted date (e.g. 28/08/2028 or 2028)
+      const matchesExp = expArray.some(b => {
+        const expStr = (b.expiryFormatted || (b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : '')).toLowerCase();
+        return expStr.includes(q);
+      });
+      if (matchesExp) {
+        score = 70;
+      } else {
+        let qi = 0;
+        for (let ci = 0; ci < name.length && qi < q.length; ci++) {
+          if (name[ci] === q[qi]) qi++;
+        }
+        if (qi === q.length) score = 20;
       }
-      if (qi === q.length) score = 20;
     }
-    if (score > 0) scored.push({ ...p, _stock: stockMap.get(String(p._id))?.totalQuantity ?? 0, _score: score });
+
+    if (score > 0) {
+      productScores.push({ product: p, stock, score });
+    }
   }
-  scored.sort((a, b) => b._score - a._score);
-  return scored.slice(0, MAX_SUGS);
+
+  productScores.sort((a, b) => b.score - a.score);
+
+  // Expand matched products into separate expiry-wise selectable records
+  const suggestions = [];
+  for (const { product: p, stock, score } of productScores) {
+    const pid = String(p._id);
+    const requiresExpiry = p.requiresExpiry !== false;
+    const expArray = stock?.expiryArray || [];
+    const totalStock = stock?.totalQuantity ?? 0;
+    const authoritativePrice = Number(p.sellingPrice || stock?.sellingPrice || 0);
+
+    if (requiresExpiry) {
+      if (expArray.length > 0) {
+        // Display each expiry-wise stock record as a separate selectable suggestion
+        expArray.forEach((exp, idx) => {
+          const expIso = exp.expiry ? moment(exp.expiry).format('YYYY-MM-DD') : '';
+          const expLabel = exp.expiryFormatted || (exp.expiry ? moment(exp.expiry).format('DD/MM/YYYY') : 'No Expiry');
+          const availQty = exp.quantity ?? 0;
+          const unitPrice = authoritativePrice > 0 ? authoritativePrice : (exp.sellingPrice || exp.purchasingPrice || 0);
+
+          suggestions.push({
+            _sugKey: `${pid}_exp_${expIso || idx}`,
+            _id: pid,
+            productId: pid,
+            product: p,
+            name: p.name || p.productName || '',
+            companyName: p.companyName || '',
+            type: p.type || p.category || '',
+            unit: p.unit || '',
+            barcode: p.barcode || '',
+            sku: p.sku || '',
+            requiresExpiry: true,
+            expiry: expIso,
+            expiryLabel: expLabel,
+            availableQty: availQty,
+            unitPrice,
+            totalAvailableStock: totalStock,
+            hasMultipleExpiries: expArray.length > 1,
+            isNewExpiryOption: false,
+            _score: score
+          });
+        });
+
+        // Add option to enter a new expiry date if user is adding a new expiry lot
+        suggestions.push({
+          _sugKey: `${pid}_new_expiry`,
+          _id: pid,
+          productId: pid,
+          product: p,
+          name: p.name || p.productName || '',
+          companyName: p.companyName || '',
+          type: p.type || p.category || '',
+          unit: p.unit || '',
+          barcode: p.barcode || '',
+          sku: p.sku || '',
+          requiresExpiry: true,
+          expiry: '',
+          expiryLabel: 'Specify New Expiry Date',
+          availableQty: 0,
+          unitPrice: authoritativePrice,
+          totalAvailableStock: totalStock,
+          hasMultipleExpiries: expArray.length > 1,
+          isNewExpiryOption: true,
+          _score: score - 1
+        });
+      } else {
+        // Product requires expiry but currently has no existing stock records
+        suggestions.push({
+          _sugKey: `${pid}_no_records`,
+          _id: pid,
+          productId: pid,
+          product: p,
+          name: p.name || p.productName || '',
+          companyName: p.companyName || '',
+          type: p.type || p.category || '',
+          unit: p.unit || '',
+          barcode: p.barcode || '',
+          sku: p.sku || '',
+          requiresExpiry: true,
+          expiry: '',
+          expiryLabel: 'No Stock (Enter Expiry)',
+          availableQty: 0,
+          unitPrice: authoritativePrice,
+          totalAvailableStock: 0,
+          hasMultipleExpiries: false,
+          isNewExpiryOption: false,
+          _score: score
+        });
+      }
+    } else {
+      // Product does NOT require expiry
+      suggestions.push({
+        _sugKey: `${pid}_no_expiry`,
+        _id: pid,
+        productId: pid,
+        product: p,
+        name: p.name || p.productName || '',
+        companyName: p.companyName || '',
+        type: p.type || p.category || '',
+        unit: p.unit || '',
+        barcode: p.barcode || '',
+        sku: p.sku || '',
+        requiresExpiry: false,
+        expiry: '',
+        expiryLabel: 'No Expiry Required',
+        availableQty: totalStock,
+        unitPrice: authoritativePrice,
+        totalAvailableStock: totalStock,
+        hasMultipleExpiries: false,
+        isNewExpiryOption: false,
+        _score: score
+      });
+    }
+
+    if (suggestions.length >= MAX_SUGS) {
+      break;
+    }
+  }
+
+  return suggestions.slice(0, MAX_SUGS);
 }
 
 /* ─────────────────────────────────────────────────────────────────────────────
@@ -162,18 +304,17 @@ function ProductDropdownPortal({ anchorRef, suggestions, activeSug, query, onSel
             <p className="text-xs font-medium">No products found{query ? ` for "${query}"` : ''}</p>
           </div>
         ) : suggestions.map((s, i) => {
-          const active   = i === activeSug;
-          const stockVal = s._stock ?? 0;
-          const stockCls = stockVal > 50
+          const active = i === activeSug;
+          const availQty = s.availableQty ?? 0;
+          const stockCls = availQty > 50
             ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800'
-            : stockVal > 0
+            : availQty > 0
             ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800'
-            : 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800';
-          const name        = s.name || s.productName || '';
-          const firstExpiry = (s._batches || [])[0]?.expiryLabel || null;
+            : 'text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700';
+          const name = s.name || s.productName || '';
 
           return (
-            <div key={s._id} data-suggestion-idx={i}
+            <div key={s._sugKey || `${s.productId}_${i}`} data-suggestion-idx={i}
               className={`flex items-start gap-3 px-3.5 py-2.5 cursor-pointer border-l-4 transition-colors ${
                 active
                   ? 'bg-[var(--ph-navy)]/10 dark:bg-[var(--ph-navy)]/25 border-[var(--ph-navy)]'
@@ -192,23 +333,50 @@ function ProductDropdownPortal({ anchorRef, suggestions, activeSug, query, onSel
 
               {/* info */}
               <div className="flex-1 min-w-0">
-                <p className="text-xs sm:text-sm font-semibold leading-tight text-[var(--ph-text)] whitespace-normal">
-                  <Highlight text={name} query={query} />
-                </p>
+                <div className="flex items-center gap-2">
+                  <p className="text-xs sm:text-sm font-semibold leading-tight text-[var(--ph-text)] whitespace-normal">
+                    <Highlight text={name} query={query} />
+                  </p>
+                  {s.isNewExpiryOption && (
+                    <span className="text-[9px] font-semibold text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-1.5 py-0.5 rounded">
+                      + New Expiry
+                    </span>
+                  )}
+                </div>
                 <p className="text-[11px] text-[var(--ph-text-secondary)] mt-0.5 leading-tight">
                   <Highlight text={s.companyName || '—'} query={query} />
                   {s.type && <><span className="mx-1 text-[var(--ph-muted)]">·</span><span>{s.type}</span></>}
-                  {s.unit && <><span className="mx-1 text-[var(--ph-muted)]">·</span><span>{s.unit}</span></>}
+                  {s.unit && <><span className="mx-1 text-[var(--ph-muted)]">·</span><span className="font-medium text-[var(--ph-text)]">{s.unit}</span></>}
                 </p>
-                <div className="flex items-center gap-2 mt-1 flex-wrap">
+                <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                  {s.requiresExpiry && s.expiry ? (
+                    <span className="text-[10px] px-2 py-0.5 rounded-md font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 flex items-center gap-1">
+                      <span className="text-[var(--ph-muted)] font-normal">Expiry:</span>
+                      <span className="font-mono">{s.expiryLabel}</span>
+                    </span>
+                  ) : s.requiresExpiry && s.isNewExpiryOption ? (
+                    <span className="text-[10px] px-2 py-0.5 rounded-md font-medium text-blue-700 dark:text-blue-300 bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800">
+                      Specify new expiry in grid
+                    </span>
+                  ) : s.requiresExpiry ? (
+                    <span className="text-[10px] px-2 py-0.5 rounded-md font-medium text-[var(--ph-muted)] italic">
+                      {s.expiryLabel || 'No existing expiry stock'}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] px-2 py-0.5 rounded-md font-medium text-slate-500 bg-slate-100 dark:bg-slate-800">
+                      No Expiry Required
+                    </span>
+                  )}
+
+                  {s.hasMultipleExpiries && !s.isNewExpiryOption && (
+                    <span className="text-[10px] text-[var(--ph-muted)] font-mono">
+                      (Total Stk: {s.totalAvailableStock})
+                    </span>
+                  )}
+
                   {s.barcode && (
                     <span className="text-[9px] font-mono text-[var(--ph-text-secondary)] bg-[var(--ph-surface-2)] px-1.5 py-0.5 rounded border border-[var(--ph-border)]">
                       {s.barcode}
-                    </span>
-                  )}
-                  {firstExpiry && (
-                    <span className="text-[10px] text-[var(--ph-text-secondary)]">
-                      Exp: <span className="font-semibold text-amber-600 dark:text-amber-400">{firstExpiry}</span>
                     </span>
                   )}
                 </div>
@@ -217,11 +385,11 @@ function ProductDropdownPortal({ anchorRef, suggestions, activeSug, query, onSel
               {/* stock + price */}
               <div className="flex flex-col items-end gap-1 flex-shrink-0">
                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${stockCls}`}>
-                  Stk {stockVal}
+                  {s.requiresExpiry && s.expiry ? `Avail: ${availQty}` : `Stk ${availQty}`}
                 </span>
-                {(s.sellingPrice || s.purchasingPrice) ? (
+                {s.unitPrice > 0 ? (
                   <span className="text-[10px] font-mono text-[var(--ph-text)] font-semibold">
-                    QR {(s.sellingPrice || s.purchasingPrice || 0).toFixed(2)}
+                    QR {Number(s.unitPrice).toFixed(2)}
                   </span>
                 ) : null}
               </div>
@@ -344,9 +512,8 @@ const GridRow = React.memo(({
   const outQty = parseFloat(row.qtyOut) || 0;
   const currentStock = parseFloat(row.currentQty) || 0;
 
-  // Base stock before this row's previous adjustment
-  const baseStock = row._id ? currentStock - (row._prevDelta || 0) : currentStock;
-  const finalQty = baseStock + inQty - outQty;
+  // Final quantity formula: Current Quantity + Quantity In - Quantity Out
+  const finalQty = currentStock + inQty - outQty;
   const hasAdjust = inQty > 0 || outQty > 0;
 
   const cellCls = (field) =>
@@ -409,7 +576,7 @@ const GridRow = React.memo(({
       {/* CURRENT QTY (read-only display) */}
       <td className="border-r border-[var(--ph-border)]/70 min-w-[90px]">
         <div className="px-2.5 py-1 text-xs text-right font-semibold font-mono text-[var(--ph-text)]">
-          {row.productId ? (baseStock || 0) : <span className="text-[var(--ph-muted)]">—</span>}
+          {row.productId ? currentStock : <span className="text-[var(--ph-muted)]">—</span>}
         </div>
       </td>
 
@@ -452,7 +619,7 @@ const GridRow = React.memo(({
                 ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
                 : 'text-[var(--ph-text)]'
             }`}>
-              {hasAdjust ? finalQty : baseStock}
+              {hasAdjust ? finalQty : currentStock}
             </span>
           ) : (
             <span className="text-[var(--ph-muted)]">—</span>
@@ -835,8 +1002,32 @@ const StockAdjustment = () => {
         const loadedRows = (doc.items || []).map(item => {
           const pid = String(item.productId?._id || item.productId || '');
           const stock = stockMap.get(pid);
-          const delta = item.quantityDelta || 0;
-          const currentQty = stock?.totalQuantity || 0;
+          const delta = Number(item.quantityDelta || 0);
+          const itemExpIso = item.expiry ? moment(item.expiry).format('YYYY-MM-DD') : '';
+
+          // Restore exact historical Current Quantity at time of adjustment from saved record
+          const currentQty = item.previousQuantity != null
+            ? Number(item.previousQuantity)
+            : (item.currentQty != null ? Number(item.currentQty) : 0);
+          const inQty = delta > 0 ? String(delta) : '';
+          const outQty = delta < 0 ? String(Math.abs(delta)) : '';
+
+          // Preserve expiry batches dropdown with saved record included
+          const liveBatches = (stock?.expiryArray || []).map(b => ({
+            expiry: b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
+            expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
+            qty: b.quantity || 0,
+            price: b.purchasingPrice || b.sellingPrice || 0
+          }));
+
+          if (itemExpIso && !liveBatches.some(b => b.expiry === itemExpIso)) {
+            liveBatches.unshift({
+              expiry: itemExpIso,
+              expiryLabel: moment(itemExpIso).isValid() ? moment(itemExpIso).format('DD/MM/YYYY') : itemExpIso,
+              qty: currentQty,
+              price: item.price || 0
+            });
+          }
 
           return {
             id: newRowId(),
@@ -846,20 +1037,15 @@ const StockAdjustment = () => {
             companyName: item.companyName || item.productId?.companyName || '',
             type: item.type || item.productId?.type || '',
             unit: item.unit || item.productId?.unit || '',
-            expiry: item.expiry ? moment(item.expiry).format('YYYY-MM-DD') : '',
+            expiry: itemExpIso,
             currentQty,
-            qtyIn: delta > 0 ? String(delta) : '',
-            qtyOut: delta < 0 ? String(Math.abs(delta)) : '',
+            qtyIn: inQty,
+            qtyOut: outQty,
             price: item.price ? String(item.price) : '',
-            remarks: item.reason || '',
+            remarks: item.reason || item.remarks || '',
             _query: item.productName || item.productId?.name || '',
             _showDrop: false,
-            _batches: (stock?.expiryArray || []).map(b => ({
-              expiry: b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
-              expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
-              qty: b.quantity || 0,
-              price: b.purchasingPrice || b.sellingPrice || 0
-            })),
+            _batches: liveBatches,
             _requiresExpiry: item.requiresExpiry !== false,
             _prevDelta: delta
           };
@@ -938,29 +1124,20 @@ const StockAdjustment = () => {
   }, []);
 
   /* ── PRODUCT SELECTION ─────────────────────────────────────────────────── */
-  const applyProduct = useCallback((rowId, product) => {
-    const pid   = String(product._id);
+  const applyProduct = useCallback((rowId, suggestion) => {
+    const pid = String(suggestion.productId || suggestion._id);
     const stock = stockMap.get(pid);
-    const reqEx = product.requiresExpiry !== false;
-    const batches = (stock?.expiryArray || [])
-      .filter(b => (b.quantity || 0) > 0)
-      .map(b => ({
-        expiry:      b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
-        expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
-        qty:         b.quantity || 0,
-        batchNumber: b.batchNumber || '',
-        price:       b.purchasingPrice || b.sellingPrice || 0,
-      }));
+    const reqEx = suggestion.requiresExpiry !== false;
+    const batches = (stock?.expiryArray || []).map(b => ({
+      expiry: b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
+      expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
+      qty: b.quantity || 0,
+      price: b.purchasingPrice || b.sellingPrice || 0,
+    }));
 
-    let expiry = '', currentQty = 0, price = '';
-    if (!reqEx) {
-      currentQty = stock?.totalQuantity || 0;
-      price      = '';
-    } else if (batches.length === 1) {
-      expiry     = batches[0].expiry;
-      currentQty = batches[0].qty;
-      price      = batches[0].price || '';
-    }
+    const expiryVal = suggestion.expiry || '';
+    const currentQty = suggestion.availableQty ?? 0;
+    const priceVal = suggestion.unitPrice ? String(suggestion.unitPrice) : '';
 
     setGridRows(prev => {
       const idx = prev.findIndex(r => r.id === rowId);
@@ -968,18 +1145,22 @@ const StockAdjustment = () => {
       const next = [...prev];
       next[idx] = {
         ...next[idx],
-        productId:   pid,
-        productName: product.name || product.productName || '',
-        companyName: product.companyName || '',
-        type:        product.type || product.category || '',
-        unit:        product.unit || '',
-        expiry,
+        productId: pid,
+        productName: suggestion.name || suggestion.productName || '',
+        companyName: suggestion.companyName || '',
+        type: suggestion.type || suggestion.category || '',
+        unit: suggestion.unit || '',
+        expiry: expiryVal,
         currentQty,
-        price,
-        _query:          product.name || product.productName || '',
-        _showDrop:       false,
-        _batches:        batches,
+        qtyIn: '',
+        qtyOut: '',
+        price: priceVal,
+        remarks: next[idx].remarks || '',
+        _query: suggestion.name || suggestion.productName || '',
+        _showDrop: false,
+        _batches: batches,
         _requiresExpiry: reqEx,
+        _prevDelta: 0
       };
       const isLast = idx === prev.length - 1;
       if (isLast) next.push(emptyRow());
@@ -989,7 +1170,8 @@ const StockAdjustment = () => {
     activeSugRef.current = 0;
     setSearchQuery('');
 
-    const nextField = reqEx ? 'expiry' : 'qtyIn';
+    // If expiry is already populated, advance focus directly to qtyIn; otherwise to expiry
+    const nextField = (reqEx && !expiryVal) ? 'expiry' : 'qtyIn';
     setActiveCell(nextField);
     focusDom(rowId, nextField);
   }, [stockMap, focusDom]);
@@ -999,25 +1181,36 @@ const StockAdjustment = () => {
     setGridRows(prev => {
       const idx = prev.findIndex(r => r.id === rowId);
       if (idx === -1) return prev;
-      const next  = [...prev];
-      const row   = { ...next[idx] };
-      const isoExp = moment(expiryVal, ['YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', 'DDMMYYYY'], true).isValid()
-        ? moment(expiryVal, ['YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', 'DDMMYYYY']).format('YYYY-MM-DD')
-        : expiryVal;
+      const next = [...prev];
+      const row = { ...next[idx] };
+      const stock = stockMap.get(row.productId);
 
-      const batch = (row._batches || []).find(b => b.expiry === isoExp);
+      const parsed = moment(expiryVal, ['YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', 'DDMMYYYY', 'YYYY/MM/DD'], true);
+      const isoExp = parsed.isValid() ? parsed.format('YYYY-MM-DD') : expiryVal;
+
       row.expiry = expiryVal;
-      if (batch) {
-        row.currentQty = batch.qty;
-        if (batch.price) row.price = batch.price;
-      } else {
-        const stock = stockMap.get(row.productId);
-        if (!row._requiresExpiry) {
-          row.currentQty = stock?.totalQuantity || 0;
+
+      if (!row._requiresExpiry) {
+        row.currentQty = stock?.totalQuantity || 0;
+      } else if (isoExp) {
+        // Look up this exact expiry in product's live expiry records
+        const batch = (stock?.expiryArray || []).find(b => {
+          const bExp = b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '';
+          return bExp === isoExp;
+        });
+        if (batch) {
+          row.currentQty = batch.quantity ?? batch.qty ?? 0;
+          if (batch.sellingPrice || batch.purchasingPrice) {
+            row.price = String(batch.sellingPrice || batch.purchasingPrice);
+          }
         } else {
+          // Newly specified expiry date has 0 existing stock
           row.currentQty = 0;
         }
+      } else {
+        row.currentQty = 0;
       }
+
       next[idx] = row;
       return next;
     });
@@ -1115,10 +1308,28 @@ const StockAdjustment = () => {
       const idx = prev.findIndex(r => r.id === rowId);
       if (idx === -1) return prev;
       const next = [...prev];
-      next[idx] = { ...next[idx], [field]: val };
-      if ((field === 'qtyIn' || field === 'qtyOut') && idx === prev.length - 1 && val !== '' && next[idx].productId) {
+      const updatedRow = { ...next[idx] };
+
+      if (field === 'qtyIn') {
+        updatedRow.qtyIn = val;
+        // Mutually exclusive: Quantity In and Quantity Out cannot both be > 0
+        if (val !== '' && parseFloat(val) > 0) {
+          updatedRow.qtyOut = '';
+        }
+      } else if (field === 'qtyOut') {
+        updatedRow.qtyOut = val;
+        // Mutually exclusive: Quantity In and Quantity Out cannot both be > 0
+        if (val !== '' && parseFloat(val) > 0) {
+          updatedRow.qtyIn = '';
+        }
+      } else {
+        updatedRow[field] = val;
+      }
+
+      if ((field === 'qtyIn' || field === 'qtyOut') && idx === prev.length - 1 && val !== '' && updatedRow.productId) {
         next.push(emptyRow());
       }
+      next[idx] = updatedRow;
       return next;
     });
   }, [applyExpiry]);
@@ -1193,15 +1404,16 @@ const StockAdjustment = () => {
   }, []);
 
   const { filledCount, activeCount } = useMemo(() => {
-    let filled = 0, active = 0;
+    const distinctProductIds = new Set();
+    let active = 0;
     gridRows.forEach(r => {
       if (!r.productId) return;
-      filled++;
+      distinctProductIds.add(String(r.productId));
       const inQty = parseFloat(r.qtyIn) || 0;
       const outQty = parseFloat(r.qtyOut) || 0;
       if (inQty > 0 || outQty > 0) active++;
     });
-    return { filledCount: filled, activeCount: active };
+    return { filledCount: distinctProductIds.size, activeCount: active };
   }, [gridRows]);
 
   /* ── SAVE DOCUMENT ──────────────────────────────────────────────────────── */
@@ -1220,6 +1432,25 @@ const StockAdjustment = () => {
       showAlert('Please add at least one product row to perform stock adjustment.', 'error');
       return;
     }
+
+    // Check for duplicate product + expiry date entries in the same adjustment
+    const seenProductExpiries = new Map();
+    rowsToValidate.forEach((r, idx) => {
+      if (!r.productId) return;
+      const expNorm = r._requiresExpiry
+        ? (moment(r.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).isValid()
+            ? moment(r.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('YYYY-MM-DD')
+            : r.expiry)
+        : 'no-expiry';
+      const key = `${r.productId}__${expNorm}`;
+      if (seenProductExpiries.has(key)) {
+        const prevRow = seenProductExpiries.get(key);
+        const expLabel = r.expiry ? moment(r.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('DD/MM/YYYY') : 'No Expiry';
+        errors.push(`Row ${idx + 1}: Duplicate entry for "${r.productName}" with expiry ${expLabel}. Row ${prevRow} already has this product and expiry.`);
+      } else {
+        seenProductExpiries.set(key, idx + 1);
+      }
+    });
 
     rowsToValidate.forEach((row, idx) => {
       const excelRow = idx + 1;
@@ -1252,14 +1483,19 @@ const StockAdjustment = () => {
         rowHasError = true;
       }
 
+      const currentAvail = Number(row.currentQty || 0);
       if (outQty > 0) {
-        const currentAvail = Number(row.currentQty || 0);
-        const prevDelta = Number(row._prevDelta || 0);
-        const baseStock = row._id ? currentAvail - prevDelta : currentAvail;
-        if (outQty > baseStock) {
-          errors.push(`Row ${excelRow}: Quantity Out (${outQty}) exceeds available stock (${baseStock}).`);
+        if (outQty > currentAvail) {
+          const expLabel = row.expiry ? moment(row.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('DD/MM/YYYY') : 'specified';
+          errors.push(`Row ${excelRow}: Quantity Out (${outQty}) exceeds available stock (${currentAvail}) for expiry ${expLabel}.`);
           rowHasError = true;
         }
+      }
+
+      const finalCalculated = currentAvail + inQty - outQty;
+      if (finalCalculated < 0) {
+        errors.push(`Row ${excelRow}: Final Quantity (${finalCalculated}) cannot be negative.`);
+        rowHasError = true;
       }
 
       const price = row.price !== '' && row.price != null ? parseFloat(row.price) : 0;
@@ -1404,7 +1640,7 @@ const StockAdjustment = () => {
       ['3. Expiry Date must be in DD-MM-YYYY format (e.g. 19-04-2025, 31-12-2026).'],
       ['4. Do NOT edit the Current Quantity column — it is for reference only.'],
       ['5. Leave Expiry Date blank for products that do not expire.'],
-      ['6. Each row = one product + one expiry batch adjustment.'],
+      ['6. Each row = one product + one expiry date adjustment.'],
     ];
 
     const wsInstr = XLSX.utils.aoa_to_sheet(instructions);
@@ -1562,7 +1798,7 @@ const StockAdjustment = () => {
         const pid   = String(product._id);
         const stock = stockMap.get(pid);
         const reqEx = product.requiresExpiry !== false;
-        const batches = (stock?.expiryArray || []).filter(b => (b.quantity || 0) > 0).map(b => ({
+        const batches = (stock?.expiryArray || []).map(b => ({
           expiry:      b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
           expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
           qty:         b.quantity || 0,
@@ -1949,7 +2185,7 @@ const StockAdjustment = () => {
                 + Add Row
               </button>
               <div className="text-xs text-[var(--ph-text-secondary)]">
-                {gridRows.filter(r => r.productId).length} products · {activeCount} with adjustments
+                {filledCount} product{filledCount !== 1 ? 's' : ''} · {activeCount} with adjustment{activeCount !== 1 ? 's' : ''}
               </div>
             </div>
           </div>
