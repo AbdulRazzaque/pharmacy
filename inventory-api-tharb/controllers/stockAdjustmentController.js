@@ -11,6 +11,19 @@ const { normalizeExpiryDate } = require("../utils/stockBalanceHelper");
 
 const normalizeExpiry = (expiry) => normalizeExpiryDate(expiry) || (expiry ? new Date(expiry) : null);
 
+const parseOptionalPrice = (val) => {
+    if (val === undefined || val === null || val === '') return null;
+    const num = Number(val);
+    return Number.isNaN(num) ? NaN : num;
+};
+
+const getItemSellingPriceInput = (item) => {
+    if (item.sellingPrice !== undefined && item.sellingPrice !== null && item.sellingPrice !== '') {
+        return item.sellingPrice;
+    }
+    return item.price;
+};
+
 const findMatchingStockBalancesByExpiry = async (productId, requestedExpiry, locationId = null, session = null) => {
     const filter = {
         productId: new mongoose.Types.ObjectId(String(productId))
@@ -61,8 +74,15 @@ const getNextAdjustmentDocNo = async (session = null) => {
     return nextDocNo;
 };
 
-const validateAdjustmentItems = async (items, session = null) => {
+const getExpiryDupKey = (requiresExpiry, normalizedExp) => {
+    if (!requiresExpiry) return 'no-expiry';
+    if (!normalizedExp || Number.isNaN(normalizedExp.getTime())) return 'invalid';
+    return normalizedExp.toISOString().slice(0, 10);
+};
+
+const validateAdjustmentItems = async (items, session = null, { isUpdate = false, existingItemMap = null } = {}) => {
     const backendErrors = [];
+    const validatedMeta = [];
 
     for (let i = 0; i < items.length; i++) {
         const item = items[i];
@@ -80,8 +100,15 @@ const validateAdjustmentItems = async (items, session = null) => {
             backendErrors.push(`Row ${rowNum}: Either Quantity In or Quantity Out is required.`);
         }
 
-        if (item.price !== undefined && item.price !== null && item.price !== '' && Number(item.price) < 0) {
-            backendErrors.push(`Row ${rowNum}: Price cannot be negative.`);
+        const parsedPurchase = parseOptionalPrice(item.purchasePrice);
+        if (parsedPurchase !== null && (Number.isNaN(parsedPurchase) || parsedPurchase < 0)) {
+            backendErrors.push(`Row ${rowNum}: Purchase Price cannot be negative or invalid.`);
+        }
+
+        const rawSelling = getItemSellingPriceInput(item);
+        const parsedSelling = parseOptionalPrice(rawSelling);
+        if (parsedSelling !== null && (Number.isNaN(parsedSelling) || parsedSelling < 0)) {
+            backendErrors.push(`Row ${rowNum}: Selling Price cannot be negative or invalid.`);
         }
 
         const product = await Product.findById(productId).session(session);
@@ -96,6 +123,56 @@ const validateAdjustmentItems = async (items, session = null) => {
                 backendErrors.push(`Row ${rowNum}: Expiry Date is required.`);
             }
         }
+
+        const expKey = getExpiryDupKey(requiresExpiry, requestedExpiry);
+        let isPreservedExisting = false;
+        if (isUpdate && existingItemMap && item._id && existingItemMap.has(String(item._id))) {
+            const existing = existingItemMap.get(String(item._id));
+            const existingNormExp = normalizeExpiry(existing.expiry);
+            const existingExpKey = getExpiryDupKey(requiresExpiry, existingNormExp);
+            if (String(existing.productId) === productId && existingExpKey === expKey) {
+                isPreservedExisting = true;
+            }
+        }
+
+        validatedMeta.push({
+            rowNum,
+            productId,
+            productName: product.name || item.productName || "Product",
+            requiresExpiry,
+            requestedExpiry,
+            expKey,
+            isPreservedExisting
+        });
+    }
+
+    // Two-pass duplicate check:
+    // 1) Allow existing persisted duplicates without error;
+    // 2) Reject any new entry (or newly modified product/expiry) that duplicates another entry.
+    const seenProductExpiries = new Map();
+
+    for (const meta of validatedMeta) {
+        if (!meta.isPreservedExisting || meta.expKey === 'invalid') continue;
+        const key = `${meta.productId}__${meta.expKey}`;
+        if (!seenProductExpiries.has(key)) {
+            seenProductExpiries.set(key, meta.rowNum);
+        }
+    }
+
+    for (const meta of validatedMeta) {
+        if (meta.isPreservedExisting || meta.expKey === 'invalid') continue;
+        const key = `${meta.productId}__${meta.expKey}`;
+        if (seenProductExpiries.has(key)) {
+            const prevRow = seenProductExpiries.get(key);
+            const expLabel = meta.requiresExpiry && meta.requestedExpiry
+                ? moment.utc(meta.requestedExpiry).format('DD/MM/YYYY')
+                : 'No Expiry';
+            backendErrors.push(
+                `Row ${meta.rowNum}: Duplicate entry for "${meta.productName}" with expiry ${expLabel}. Row ${prevRow} already has this product and expiry.`
+            );
+        } else {
+            seenProductExpiries.set(key, meta.rowNum);
+        }
     }
 
     if (backendErrors.length > 0) {
@@ -107,7 +184,11 @@ const applySingleAdjustmentLine = async ({ item, reqUser, docNo, note, locationI
     const { productId } = item;
     const delta = Number(item.quantityDelta);
     const requestedExpiry = normalizeExpiry(item.expiry);
-    const price = item.price !== undefined && item.price !== null && item.price !== '' ? Number(item.price) : 0;
+    const parsedPurchase = parseOptionalPrice(item.purchasePrice);
+    const purchasePrice = (parsedPurchase !== null && !Number.isNaN(parsedPurchase)) ? parsedPurchase : null;
+    const rawSelling = getItemSellingPriceInput(item);
+    const parsedSelling = parseOptionalPrice(rawSelling);
+    const enteredSellingPrice = (parsedSelling !== null && !Number.isNaN(parsedSelling)) ? parsedSelling : 0;
     const reason = item.reason || note || (delta > 0 ? "Stock adjustment (in)" : "Stock adjustment (out)");
 
     const product = await Product.findById(productId).session(session);
@@ -118,7 +199,7 @@ const applySingleAdjustmentLine = async ({ item, reqUser, docNo, note, locationI
     const previousBalance = balances.reduce((sum, b) => sum + (Number(b.quantity) || 0), 0);
     const newBalance = previousBalance + delta;
     const productSellingPrice = Number(product.sellingPrice || 0);
-    const effectivePrice = price > 0 ? price : productSellingPrice;
+    const effectiveSellingPrice = enteredSellingPrice > 0 ? enteredSellingPrice : productSellingPrice;
 
     if (balances.length === 0) {
         const newBalanceDoc = new StockBalance({
@@ -127,8 +208,9 @@ const applySingleAdjustmentLine = async ({ item, reqUser, docNo, note, locationI
             batchNumber: "",
             expiry: requestedExpiry,
             quantity: Math.max(0, newBalance),
-            purchasingPrice: price,
-            sellingPrice: effectivePrice
+            // Never overwrite Stock-In purchasing price from Stock Adjustment
+            purchasingPrice: 0,
+            sellingPrice: effectiveSellingPrice
         });
         await newBalanceDoc.save(session ? { session } : {});
     } else if (balances.length === 1) {
@@ -136,9 +218,9 @@ const applySingleAdjustmentLine = async ({ item, reqUser, docNo, note, locationI
         balanceDoc.quantity = Math.max(0, newBalance);
         balanceDoc.batchNumber = "";
         if (requestedExpiry) balanceDoc.expiry = requestedExpiry;
-        if (price > 0) {
-            balanceDoc.purchasingPrice = price;
-            balanceDoc.sellingPrice = price;
+        // Never overwrite balanceDoc.purchasingPrice (Stock-In price is independent)
+        if (enteredSellingPrice > 0) {
+            balanceDoc.sellingPrice = enteredSellingPrice;
         } else if (productSellingPrice > 0) {
             balanceDoc.sellingPrice = productSellingPrice;
         }
@@ -151,9 +233,8 @@ const applySingleAdjustmentLine = async ({ item, reqUser, docNo, note, locationI
         primary.quantity = Math.max(0, newBalance);
         primary.batchNumber = "";
         if (requestedExpiry) primary.expiry = requestedExpiry;
-        if (price > 0) {
-            primary.purchasingPrice = price;
-            primary.sellingPrice = price;
+        if (enteredSellingPrice > 0) {
+            primary.sellingPrice = enteredSellingPrice;
         } else if (productSellingPrice > 0) {
             primary.sellingPrice = productSellingPrice;
         }
@@ -172,8 +253,11 @@ const applySingleAdjustmentLine = async ({ item, reqUser, docNo, note, locationI
         requiresExpiry: product.requiresExpiry !== false,
         expiry: requestedExpiry,
         batchNumber: "",
-        price: effectivePrice,
+        purchasePrice,
+        sellingPrice: effectiveSellingPrice,
+        price: effectiveSellingPrice,
         quantityDelta: delta,
+        currentQty: previousBalance,
         previousQuantity: previousBalance,
         newQuantity: Math.max(0, newBalance),
         runningBalance: Math.max(0, newBalance),
@@ -280,8 +364,11 @@ class stockAdjustmentController {
                         unit: applied.unit || "",
                         expiry: applied.expiry,
                         batchNumber: applied.batchNumber,
-                        price: applied.price,
+                        purchasePrice: applied.purchasePrice,
+                        sellingPrice: applied.sellingPrice,
+                        price: applied.sellingPrice,
                         quantityDelta: applied.quantityDelta,
+                        currentQty: applied.currentQty ?? applied.previousQuantity,
                         previousQuantity: applied.previousQuantity,
                         newQuantity: applied.newQuantity,
                         runningBalance: applied.runningBalance,
@@ -297,8 +384,9 @@ class stockAdjustmentController {
                         quantityDelta: applied.quantityDelta,
                         previousBalance: applied.previousQuantity,
                         newBalance: applied.newQuantity,
-                        unitCost: applied.price,
-                        sellingPrice: applied.price,
+                        unitCost: applied.purchasePrice != null ? applied.purchasePrice : 0,
+                        purchasePrice: applied.purchasePrice,
+                        sellingPrice: applied.sellingPrice,
                         transactionType: "STOCK_ADJUSTMENT",
                         referenceType: "StockAdjustment",
                         referenceId: adjItem._id,
@@ -392,19 +480,29 @@ class stockAdjustmentController {
             if (!docNo) throw new Error("Document number (docNo) is required");
             if (!Array.isArray(items)) throw new Error("items must be an array");
 
-            await validateAdjustmentItems(items, session);
-
             const headerDoc = await StockAdjustmentHeader.findOne({ docNo: Number(docNo) }).session(session);
             if (!headerDoc) throw new Error(`Stock Adjustment Document #${docNo} not found`);
+
+            const existingItems = await StockAdjustmentItem.find({ stockAdjustmentId: headerDoc._id }).session(session);
+            const existingItemMap = new Map();
+            existingItems.forEach(i => existingItemMap.set(String(i._id), i));
+
+            // If historical doc came from InventoryTransaction fallback without StockAdjustmentItem docs, include those too for duplicate identity check
+            const dupCheckMap = new Map(existingItemMap);
+            if (existingItems.length === 0) {
+                const legacyTxns = await InventoryTransaction.find({
+                    docNo: headerDoc.docNo,
+                    transactionType: "STOCK_ADJUSTMENT"
+                }).session(session).lean();
+                legacyTxns.forEach(t => dupCheckMap.set(String(t._id), t));
+            }
+
+            await validateAdjustmentItems(items, session, { isUpdate: true, existingItemMap: dupCheckMap });
 
             if (date) headerDoc.date = new Date(date);
             if (note !== undefined) headerDoc.note = note;
             if (locationId !== undefined) headerDoc.locationId = locationId || null;
             await headerDoc.save(session ? { session } : {});
-
-            const existingItems = await StockAdjustmentItem.find({ stockAdjustmentId: headerDoc._id }).session(session);
-            const existingItemMap = new Map();
-            existingItems.forEach(i => existingItemMap.set(String(i._id), i));
 
             const payloadItemIds = new Set(items.filter(i => i._id).map(i => String(i._id)));
 
@@ -428,7 +526,11 @@ class stockAdjustmentController {
                 const productId = String(item.productId);
                 const delta = Number(item.quantityDelta);
                 const requestedExpiry = normalizeExpiry(item.expiry);
-                const price = item.price !== undefined && item.price !== null && item.price !== '' ? Number(item.price) : 0;
+                const parsedPurchase = parseOptionalPrice(item.purchasePrice);
+                const purchasePrice = (parsedPurchase !== null && !Number.isNaN(parsedPurchase)) ? parsedPurchase : null;
+                const rawSelling = getItemSellingPriceInput(item);
+                const parsedSelling = parseOptionalPrice(rawSelling);
+                const sellingPriceInput = (parsedSelling !== null && !Number.isNaN(parsedSelling)) ? parsedSelling : null;
                 const reason = item.reason || note || (delta > 0 ? "Stock adjustment (in)" : "Stock adjustment (out)");
 
                 affectedProductIds.add(productId);
@@ -439,12 +541,29 @@ class stockAdjustmentController {
 
                 let adjItem;
                 const prod = await Product.findById(productId).session(session);
+                const effectiveSelling = sellingPriceInput !== null
+                    ? sellingPriceInput
+                    : Number(prod?.sellingPrice || 0);
+
                 if (item._id && existingItemMap.has(String(item._id))) {
                     adjItem = existingItemMap.get(String(item._id));
                     const oldDelta = Number(adjItem.quantityDelta || 0);
-                    const baseQty = currentBal - oldDelta;
-                    const prevQty = baseQty;
-                    const newQty = Math.max(0, baseQty + delta);
+                    const oldSelling = (adjItem.sellingPrice !== undefined && adjItem.sellingPrice !== null)
+                        ? Number(adjItem.sellingPrice)
+                        : Number(adjItem.price || 0);
+                    const finalSelling = sellingPriceInput !== null ? sellingPriceInput : oldSelling;
+
+                    // Preserve the original historical Current Qty snapshot unless product or expiry changed
+                    const oldExpIso = adjItem.expiry ? moment.utc(adjItem.expiry).format('YYYY-MM-DD') : '';
+                    const newExpIso = requestedExpiry ? moment.utc(requestedExpiry).format('YYYY-MM-DD') : '';
+                    const sameProductAndExpiry = String(adjItem.productId) === productId && oldExpIso === newExpIso;
+                    const storedSnapshot = adjItem.currentQty != null
+                        ? Number(adjItem.currentQty)
+                        : (adjItem.previousQuantity != null ? Number(adjItem.previousQuantity) : (currentBal - oldDelta));
+                    const prevQty = sameProductAndExpiry ? storedSnapshot : currentBal;
+                    const newQty = (sameProductAndExpiry && oldDelta === delta && adjItem.newQuantity != null)
+                        ? Number(adjItem.newQuantity)
+                        : Math.max(0, prevQty + delta);
 
                     adjItem.productId = productId;
                     adjItem.productName = prod?.name || adjItem.productName || item.productName || "";
@@ -453,8 +572,11 @@ class stockAdjustmentController {
                     adjItem.unit = prod?.unit || adjItem.unit || item.unit || "";
                     adjItem.expiry = requestedExpiry;
                     adjItem.batchNumber = "";
-                    adjItem.price = price;
+                    adjItem.purchasePrice = purchasePrice;
+                    adjItem.sellingPrice = finalSelling;
+                    adjItem.price = finalSelling;
                     adjItem.quantityDelta = delta;
+                    adjItem.currentQty = prevQty;
                     adjItem.previousQuantity = prevQty;
                     adjItem.newQuantity = newQty;
                     adjItem.runningBalance = newQty;
@@ -470,8 +592,9 @@ class stockAdjustmentController {
                         txn.quantityDelta = delta;
                         txn.previousBalance = prevQty;
                         txn.newBalance = newQty;
-                        txn.unitCost = price;
-                        txn.sellingPrice = price;
+                        txn.unitCost = purchasePrice != null ? purchasePrice : 0;
+                        txn.purchasePrice = purchasePrice;
+                        txn.sellingPrice = finalSelling;
                         txn.date = date ? new Date(date) : headerDoc.date;
                         txn.remarks = reason;
                         await txn.save(session ? { session } : {});
@@ -484,8 +607,9 @@ class stockAdjustmentController {
                             quantityDelta: delta,
                             previousBalance: prevQty,
                             newBalance: newQty,
-                            unitCost: price,
-                            sellingPrice: price,
+                            unitCost: purchasePrice != null ? purchasePrice : 0,
+                            purchasePrice,
+                            sellingPrice: finalSelling,
                             transactionType: "STOCK_ADJUSTMENT",
                             referenceType: "StockAdjustment",
                             referenceId: adjItem._id,
@@ -497,8 +621,22 @@ class stockAdjustmentController {
                         await txn.save(session ? { session } : {});
                     }
                 } else {
-                    const prevQty = currentBal;
-                    const newQty = Math.max(0, currentBal + delta);
+                    let legacyTxn = null;
+                    if (item._id) {
+                        legacyTxn = await InventoryTransaction.findOne({
+                            _id: item._id,
+                            transactionType: "STOCK_ADJUSTMENT"
+                        }).session(session).lean();
+                    }
+                    const newExpIso = requestedExpiry ? moment.utc(requestedExpiry).format('YYYY-MM-DD') : '';
+                    const legacyExpIso = legacyTxn?.expiry ? moment.utc(legacyTxn.expiry).format('YYYY-MM-DD') : '';
+                    const matchesLegacySnapshot = legacyTxn &&
+                        String(legacyTxn.productId) === productId &&
+                        legacyExpIso === newExpIso &&
+                        legacyTxn.previousBalance != null;
+
+                    const prevQty = matchesLegacySnapshot ? Number(legacyTxn.previousBalance) : currentBal;
+                    const newQty = Math.max(0, prevQty + delta);
 
                     adjItem = new StockAdjustmentItem({
                         stockAdjustmentId: headerDoc._id,
@@ -509,14 +647,25 @@ class stockAdjustmentController {
                         unit: prod?.unit || item.unit || "",
                         expiry: requestedExpiry,
                         batchNumber: "",
-                        price,
+                        purchasePrice,
+                        sellingPrice: effectiveSelling,
+                        price: effectiveSelling,
                         quantityDelta: delta,
+                        currentQty: prevQty,
                         previousQuantity: prevQty,
                         newQuantity: newQty,
                         runningBalance: newQty,
                         reason
                     });
                     await adjItem.save(session ? { session } : {});
+
+                    // Avoid orphan duplicate txn if this payload came from a transaction-fallback row
+                    if (item._id) {
+                        await InventoryTransaction.deleteMany(
+                            { _id: item._id, transactionType: "STOCK_ADJUSTMENT" },
+                            session ? { session } : {}
+                        );
+                    }
 
                     const txn = new InventoryTransaction({
                         productId,
@@ -526,8 +675,9 @@ class stockAdjustmentController {
                         quantityDelta: delta,
                         previousBalance: prevQty,
                         newBalance: newQty,
-                        unitCost: price,
-                        sellingPrice: price,
+                        unitCost: purchasePrice != null ? purchasePrice : 0,
+                        purchasePrice,
+                        sellingPrice: effectiveSelling,
                         transactionType: "STOCK_ADJUSTMENT",
                         referenceType: "StockAdjustment",
                         referenceId: adjItem._id,
@@ -543,6 +693,9 @@ class stockAdjustmentController {
             }
 
             // 3. Recalculate running balances and stock balance for all affected products
+            // Note: Do NOT overwrite StockAdjustmentItem.currentQty / previousQuantity / newQuantity
+            // with product-wide InventoryTransaction running balances; each StockAdjustmentItem retains
+            // its expiry-wise historical snapshot from when the adjustment entry was created.
             for (const pid of affectedProductIds) {
                 await recalculateRunningBalances(pid, session);
             }
@@ -630,7 +783,91 @@ class stockAdjustmentController {
     }
 
     async updateAdjustmentItem(req, res) {
-        return res.status(200).json({ msg: "success" });
+        try {
+            const {
+                documentId,
+                quantityDelta,
+                expiry,
+                reason,
+                purchasePrice,
+                sellingPrice,
+                price
+            } = req.body || {};
+
+            if (!documentId) {
+                return res.status(400).json({ msg: "error", error: "documentId is required" });
+            }
+
+            let adjItem = await StockAdjustmentItem.findById(documentId);
+            let txn = adjItem
+                ? await InventoryTransaction.findOne({ referenceType: "StockAdjustment", referenceId: adjItem._id })
+                : await InventoryTransaction.findById(documentId);
+
+            if (!adjItem && !txn) {
+                return res.status(404).json({ msg: "error", error: "Adjustment record not found" });
+            }
+
+            const delta = Number(quantityDelta);
+            if (!delta || delta === 0 || Number.isNaN(delta)) {
+                return res.status(400).json({ msg: "error", error: "Quantity must be a valid non-zero number" });
+            }
+
+            const parsedPurchase = parseOptionalPrice(purchasePrice);
+            if (parsedPurchase !== null && (Number.isNaN(parsedPurchase) || parsedPurchase < 0)) {
+                return res.status(400).json({ msg: "error", error: "Purchase Price cannot be negative or invalid" });
+            }
+
+            const rawSelling = sellingPrice !== undefined && sellingPrice !== null && sellingPrice !== '' ? sellingPrice : price;
+            const parsedSelling = parseOptionalPrice(rawSelling);
+            if (parsedSelling !== null && (Number.isNaN(parsedSelling) || parsedSelling < 0)) {
+                return res.status(400).json({ msg: "error", error: "Selling Price cannot be negative or invalid" });
+            }
+
+            const normalizedExp = expiry !== undefined ? normalizeExpiry(expiry) : (adjItem?.expiry ?? txn?.expiry ?? null);
+            const productId = String(adjItem?.productId || txn?.productId);
+
+            if (adjItem) {
+                const oldSelling = adjItem.sellingPrice != null ? Number(adjItem.sellingPrice) : Number(adjItem.price || 0);
+                const finalSelling = parsedSelling !== null ? parsedSelling : oldSelling;
+                const prevSnapshot = adjItem.currentQty != null
+                    ? Number(adjItem.currentQty)
+                    : (adjItem.previousQuantity != null ? Number(adjItem.previousQuantity) : 0);
+                const updatedNewQty = Math.max(0, prevSnapshot + delta);
+
+                adjItem.quantityDelta = delta;
+                adjItem.currentQty = prevSnapshot;
+                adjItem.previousQuantity = prevSnapshot;
+                adjItem.newQuantity = updatedNewQty;
+                adjItem.runningBalance = updatedNewQty;
+                adjItem.expiry = normalizedExp;
+                if (purchasePrice !== undefined) adjItem.purchasePrice = parsedPurchase;
+                adjItem.sellingPrice = finalSelling;
+                adjItem.price = finalSelling;
+                if (reason !== undefined) adjItem.reason = reason;
+                await adjItem.save();
+            }
+
+            if (txn) {
+                const oldSelling = Number(txn.sellingPrice || 0);
+                const finalSelling = parsedSelling !== null ? parsedSelling : oldSelling;
+                txn.quantityDelta = delta;
+                txn.expiry = normalizedExp;
+                if (purchasePrice !== undefined) {
+                    txn.purchasePrice = parsedPurchase;
+                    txn.unitCost = parsedPurchase != null ? parsedPurchase : 0;
+                }
+                txn.sellingPrice = finalSelling;
+                if (reason !== undefined) txn.remarks = reason;
+                await txn.save();
+            }
+
+            await recalculateRunningBalances(productId);
+
+            return res.status(200).json({ msg: "success", result: adjItem || txn });
+        } catch (err) {
+            console.error("updateAdjustmentItem error:", err);
+            return res.status(500).json({ msg: "error", error: err.message });
+        }
     }
 
     async getStockAdjustmentByDocNo(req, res) {
@@ -644,7 +881,7 @@ class stockAdjustmentController {
             if (!header) return res.status(404).json({ msg: "Not Found", result: "Document not found" });
 
             let items = await StockAdjustmentItem.find({ stockAdjustmentId: header._id })
-                .populate("productId", "name companyName type unit requiresExpiry")
+                .populate("productId", "name companyName type unit requiresExpiry sellingPrice")
                 .lean();
 
             // Fallback to InventoryTransaction for historical documents where items were only in transactions
@@ -652,7 +889,7 @@ class stockAdjustmentController {
                 const txns = await InventoryTransaction.find({
                     docNo: header.docNo,
                     transactionType: "STOCK_ADJUSTMENT"
-                }).populate("productId", "name companyName type unit requiresExpiry").lean();
+                }).populate("productId", "name companyName type unit requiresExpiry sellingPrice").lean();
 
                 if (txns && txns.length > 0) {
                     items = txns.map(t => ({
@@ -664,8 +901,11 @@ class stockAdjustmentController {
                         unit: t.productId?.unit || "",
                         requiresExpiry: t.productId?.requiresExpiry !== false,
                         expiry: t.expiry,
-                        price: t.sellingPrice || t.unitCost || 0,
+                        purchasePrice: (t.purchasePrice !== undefined && t.purchasePrice !== null) ? Number(t.purchasePrice) : null,
+                        sellingPrice: Number(t.sellingPrice || 0),
+                        price: Number(t.sellingPrice || 0),
                         quantityDelta: t.quantityDelta,
+                        currentQty: t.previousBalance != null ? Number(t.previousBalance) : 0,
                         previousQuantity: t.previousBalance != null ? t.previousBalance : 0,
                         newQuantity: t.newBalance != null ? t.newBalance : 0,
                         runningBalance: t.newBalance != null ? t.newBalance : 0,
@@ -686,6 +926,15 @@ class stockAdjustmentController {
                 updatedAt: header.updatedAt,
                 items: (items || []).map(item => {
                     const prod = item.productId && typeof item.productId === 'object' ? item.productId : null;
+                    const resolvedSelling = (item.sellingPrice !== undefined && item.sellingPrice !== null)
+                        ? Number(item.sellingPrice)
+                        : Number(item.price || 0);
+                    const resolvedPurchase = (item.purchasePrice !== undefined && item.purchasePrice !== null)
+                        ? Number(item.purchasePrice)
+                        : null;
+                    const resolvedCurrentQty = item.currentQty != null
+                        ? Number(item.currentQty)
+                        : (item.previousQuantity != null ? Number(item.previousQuantity) : 0);
                     return {
                         _id: item._id,
                         productId: prod?._id || item.productId,
@@ -695,10 +944,13 @@ class stockAdjustmentController {
                         unit: item.unit || prod?.unit || "",
                         requiresExpiry: prod ? prod.requiresExpiry !== false : true,
                         expiry: item.expiry,
-                        price: item.price || 0,
+                        purchasePrice: resolvedPurchase,
+                        sellingPrice: resolvedSelling,
+                        price: resolvedSelling,
                         quantityDelta: item.quantityDelta,
-                        previousQuantity: item.previousQuantity != null ? item.previousQuantity : 0,
-                        newQuantity: item.newQuantity != null ? item.newQuantity : 0,
+                        currentQty: resolvedCurrentQty,
+                        previousQuantity: resolvedCurrentQty,
+                        newQuantity: item.newQuantity != null ? item.newQuantity : Math.max(0, resolvedCurrentQty + Number(item.quantityDelta || 0)),
                         runningBalance: item.runningBalance != null ? item.runningBalance : 0,
                         reason: item.reason || item.remarks || ""
                     };

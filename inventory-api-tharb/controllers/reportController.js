@@ -9,6 +9,8 @@ const StockInItem = require("../models/StockInItemModule");
 const StockOutHeader = require("../models/StockOutHeaderModule");
 const StockOutItem = require("../models/StockOutItemModule");
 const StockOutPdf = require("../models/StockOutPdfModule");
+const StockAdjustmentHeader = require("../models/StockAdjustmentHeaderModule");
+const StockAdjustmentItem = require("../models/StockAdjustmentItemModule");
 
 const parseDateRange = (startDate, endDate, from, to) => {
     let start = null;
@@ -615,27 +617,62 @@ const reportController = {
                 .sort({ date: -1, createdAt: -1 })
                 .lean();
 
-            const rows = txns.map((t) => ({
-                _id: t._id,
-                documentId: t.referenceId || t._id,
-                itemIndex: 0,
-                productId: String(t.productId?._id || t.productId || ''),
-                productName: t.productId?.name || '',
-                companyName: t.productId?.companyName || '',
-                unit: t.productId?.unit || '',
-                adjustmentDate: t.date || t.createdAt,
-                expiry: t.expiry || null,
-                batchNumber: t.batchNumber || '',
-                price: t.sellingPrice || t.unitCost || 0,
-                adjustedQuantity: t.quantityDelta || 0,
-                previousStock: t.previousBalance || 0,
-                updatedStock: t.newBalance || 0,
-                docNo: t.docNo,
-                referenceNumber: t.docNo,
-                reason: t.remarks || '',
-                note: t.remarks || '',
-                userName: t.createdBy?.userName || 'N/A'
-            }));
+            const refIds = txns.map(t => t.referenceId).filter(Boolean);
+            const adjItems = refIds.length > 0
+                ? await StockAdjustmentItem.find({ _id: { $in: refIds } }).lean()
+                : [];
+            const adjItemMap = new Map();
+            adjItems.forEach(item => adjItemMap.set(String(item._id), item));
+
+            const rows = txns.map((t) => {
+                const adjItem = t.referenceId ? adjItemMap.get(String(t.referenceId)) : null;
+                const delta = Number(t.quantityDelta || 0);
+                const qtyIn = delta > 0 ? delta : 0;
+                const qtyOut = delta < 0 ? Math.abs(delta) : 0;
+
+                const purchasePrice = (adjItem && adjItem.purchasePrice !== undefined && adjItem.purchasePrice !== null)
+                    ? Number(adjItem.purchasePrice)
+                    : (t.purchasePrice !== undefined && t.purchasePrice !== null ? Number(t.purchasePrice) : null);
+
+                const sellingPrice = (adjItem && adjItem.sellingPrice !== undefined && adjItem.sellingPrice !== null)
+                    ? Number(adjItem.sellingPrice)
+                    : ((adjItem && adjItem.price !== undefined && adjItem.price !== null)
+                        ? Number(adjItem.price)
+                        : Number(t.sellingPrice || 0));
+
+                const prevSnapshot = adjItem
+                    ? (adjItem.currentQty != null ? Number(adjItem.currentQty) : (adjItem.previousQuantity != null ? Number(adjItem.previousQuantity) : (t.previousBalance || 0)))
+                    : (t.previousBalance || 0);
+                const newSnapshot = adjItem && adjItem.newQuantity != null
+                    ? Number(adjItem.newQuantity)
+                    : (t.newBalance || 0);
+
+                return {
+                    _id: t._id,
+                    documentId: adjItem?._id || t.referenceId || t._id,
+                    itemIndex: 0,
+                    productId: String(t.productId?._id || t.productId || ''),
+                    productName: adjItem?.productName || t.productId?.name || '',
+                    companyName: adjItem?.companyName || t.productId?.companyName || '',
+                    unit: adjItem?.unit || t.productId?.unit || '',
+                    adjustmentDate: t.date || t.createdAt,
+                    expiry: t.expiry || null,
+                    batchNumber: t.batchNumber || '',
+                    purchasePrice,
+                    sellingPrice,
+                    price: sellingPrice,
+                    qtyIn,
+                    qtyOut,
+                    adjustedQuantity: delta,
+                    previousStock: prevSnapshot,
+                    updatedStock: newSnapshot,
+                    docNo: t.docNo,
+                    referenceNumber: t.docNo,
+                    reason: adjItem?.reason || t.remarks || '',
+                    note: adjItem?.reason || t.remarks || '',
+                    userName: t.createdBy?.userName || 'N/A'
+                };
+            });
 
             return res.status(200).json({ msg: "success", result: rows });
         } catch (err) {
@@ -646,7 +683,7 @@ const reportController = {
 
     async getAveragePriceReport(req, res) {
         try {
-            const products = await Product.find({}).sort({ name: 1 }).lean();
+            const products = await Product.find({ isDeleted: { $ne: true } }).sort({ name: 1 }).lean();
             const txns = await InventoryTransaction.find({ transactionType: 'STOCK_IN' })
                 .sort({ date: 1, createdAt: 1 })
                 .lean();
@@ -679,10 +716,28 @@ const reportController = {
             });
 
             const productTotalsMap = new Map();
+            const ensureEntry = (pId) => {
+                if (!productTotalsMap.has(pId)) {
+                    productTotalsMap.set(pId, {
+                        totalQty: 0,
+                        totalVal: 0,
+                        stockInQty: 0,
+                        stockInVal: 0,
+                        adjustmentQty: 0,
+                        adjustmentVal: 0,
+                        history: []
+                    });
+                }
+                return productTotalsMap.get(pId);
+            };
+
+            // 1. Stock-In Purchase Transactions
             txns.forEach((t) => {
                 const pId = String(t.productId);
                 const qty = Math.abs(t.quantityDelta || t.quantity || 0);
+                if (qty <= 0) return;
                 const price = Number(t.unitCost || 0);
+                if (Number.isNaN(price) || price < 0) return;
 
                 let suppObj = null;
                 if (t.referenceId) {
@@ -698,38 +753,130 @@ const reportController = {
                 }
                 const supplierName = suppObj?.name || suppObj?.supplierName || suppObj?.companyName || 'N/A';
 
-                if (!productTotalsMap.has(pId)) {
-                    productTotalsMap.set(pId, { totalQty: 0, totalVal: 0, history: [] });
-                }
-                const entry = productTotalsMap.get(pId);
+                const entry = ensureEntry(pId);
+                const lineVal = qty * price;
                 entry.totalQty += qty;
-                entry.totalVal += (qty * price);
+                entry.totalVal += lineVal;
+                entry.stockInQty += qty;
+                entry.stockInVal += lineVal;
                 entry.history.push({
                     _id: t._id,
+                    source: 'Stock-In',
                     docNo: t.docNo || '',
                     date: t.date || t.createdAt,
-                    supplierName: supplierName,
+                    supplierName,
                     purchasingPrice: price,
                     quantity: qty,
-                    totalValue: qty * price
+                    totalValue: lineVal
+                });
+            });
+
+            // 2. Stock Adjustment Purchase Transactions (positive Qty In + valid positive purchasePrice ONLY)
+            const adjItems = await StockAdjustmentItem.find({
+                quantityDelta: { $gt: 0 },
+                purchasePrice: { $ne: null, $gt: 0 }
+            })
+                .populate("stockAdjustmentId", "docNo date note")
+                .sort({ createdAt: 1 })
+                .lean();
+
+            const seenAdjItemIds = new Set();
+            adjItems.forEach((item) => {
+                const pId = String(item.productId);
+                const qty = Number(item.quantityDelta || 0);
+                const pPrice = Number(item.purchasePrice);
+                if (qty <= 0 || Number.isNaN(pPrice) || pPrice <= 0) return;
+
+                seenAdjItemIds.add(String(item._id));
+                const header = item.stockAdjustmentId && typeof item.stockAdjustmentId === 'object' ? item.stockAdjustmentId : null;
+                const docNo = header?.docNo || '';
+                const entry = ensureEntry(pId);
+                const lineVal = qty * pPrice;
+
+                entry.totalQty += qty;
+                entry.totalVal += lineVal;
+                entry.adjustmentQty += qty;
+                entry.adjustmentVal += lineVal;
+                entry.history.push({
+                    _id: `adj_${item._id}`,
+                    source: 'Stock Adjustment',
+                    docNo,
+                    adjustmentDocNo: docNo,
+                    date: header?.date || item.createdAt,
+                    supplierName: docNo ? `Adjustment #${docNo}` : 'Stock Adjustment',
+                    purchasingPrice: pPrice,
+                    purchasePrice: pPrice,
+                    quantity: qty,
+                    totalValue: lineVal,
+                    remarks: item.reason || header?.note || ''
+                });
+            });
+
+            // Fallback for any adjustment transaction without StockAdjustmentItem
+            const adjTxnsFallback = await InventoryTransaction.find({
+                transactionType: 'STOCK_ADJUSTMENT',
+                quantityDelta: { $gt: 0 },
+                purchasePrice: { $ne: null, $gt: 0 }
+            }).lean();
+
+            adjTxnsFallback.forEach((t) => {
+                if (t.referenceId && seenAdjItemIds.has(String(t.referenceId))) return;
+                const pId = String(t.productId);
+                const qty = Number(t.quantityDelta || 0);
+                const pPrice = Number(t.purchasePrice);
+                if (qty <= 0 || Number.isNaN(pPrice) || pPrice <= 0) return;
+
+                const entry = ensureEntry(pId);
+                const lineVal = qty * pPrice;
+                entry.totalQty += qty;
+                entry.totalVal += lineVal;
+                entry.adjustmentQty += qty;
+                entry.adjustmentVal += lineVal;
+                entry.history.push({
+                    _id: `adj_txn_${t._id}`,
+                    source: 'Stock Adjustment',
+                    docNo: t.docNo || '',
+                    adjustmentDocNo: t.docNo || '',
+                    date: t.date || t.createdAt,
+                    supplierName: t.docNo ? `Adjustment #${t.docNo}` : 'Stock Adjustment',
+                    purchasingPrice: pPrice,
+                    purchasePrice: pPrice,
+                    quantity: qty,
+                    totalValue: lineVal,
+                    remarks: t.remarks || ''
                 });
             });
 
             const rows = products.map((p) => {
                 const pId = String(p._id);
-                const totals = productTotalsMap.get(pId) || { totalQty: 0, totalVal: 0, history: [] };
+                const totals = productTotalsMap.get(pId) || {
+                    totalQty: 0,
+                    totalVal: 0,
+                    stockInQty: 0,
+                    stockInVal: 0,
+                    adjustmentQty: 0,
+                    adjustmentVal: 0,
+                    history: []
+                };
                 const totalQuantity = totals.totalQty;
                 const averagePurchasePrice = totalQuantity > 0 ? (totals.totalVal / totalQuantity) : 0;
+
+                totals.history.sort((a, b) => new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime());
 
                 return {
                     _id: p._id,
                     productName: p.name || '',
                     companyName: p.companyName || '',
                     unit: p.unit || '',
-                    totalQuantity: totalQuantity,
+                    totalQuantity,
+                    stockInQuantity: totals.stockInQty,
+                    adjustmentQuantity: totals.adjustmentQty,
+                    stockInPurchaseValue: totals.stockInVal,
+                    adjustmentPurchaseValue: totals.adjustmentVal,
                     averagePurchasePrice: Number(averagePurchasePrice.toFixed(2)),
                     exactAveragePrice: averagePurchasePrice,
-                    totalPurchaseValue: totals.totalVal,
+                    totalPurchaseValue: Number(totals.totalVal.toFixed(2)),
+                    exactTotalPurchaseValue: totals.totalVal,
                     history: totals.history
                 };
             });

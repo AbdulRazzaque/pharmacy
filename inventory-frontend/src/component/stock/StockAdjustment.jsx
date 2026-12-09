@@ -32,18 +32,118 @@ const emptyRow = () => ({
   currentQty: '',
   qtyIn: '',
   qtyOut: '',
-  price: '',
+  purchasePrice: '',
+  sellingPrice: '',
   remarks: '',
   _query: '',
   _showDrop: false,
   _batches: [],     // available expiry batches for selected product
   _requiresExpiry: false,
   _prevDelta: 0,
+  _origProductId: '',
+  _origExpiry: '',
+  _duplicateError: '',
 });
 
+const getNormalizedExpiryKey = (requiresExpiry, expiryVal) => {
+  if (!requiresExpiry) return 'no-expiry';
+  if (!expiryVal) return '';
+  const parsed = moment(expiryVal, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY', 'DDMMYYYY', 'YYYY/MM/DD'], true);
+  return parsed.isValid() ? parsed.format('YYYY-MM-DD') : String(expiryVal).trim();
+};
+
+const formatExpiryDisplayLabel = (requiresExpiry, expiryVal) => {
+  if (!requiresExpiry) return 'No Expiry';
+  if (!expiryVal) return 'No Expiry';
+  const parsed = moment(expiryVal, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY', 'DDMMYYYY', 'YYYY/MM/DD'], true);
+  return parsed.isValid() ? parsed.format('DD/MM/YYYY') : String(expiryVal);
+};
+
+// Existing persisted rows that keep their original (productId, expiry) are allowed
+// even if historical documents contain duplicate product+expiry rows.
+const isPreservedExistingRow = (row) => {
+  if (!row?._id || !row.productId) return false;
+  const curExpKey = getNormalizedExpiryKey(row._requiresExpiry, row.expiry);
+  const origExpKey = getNormalizedExpiryKey(row._requiresExpiry, row._origExpiry);
+  return String(row.productId) === String(row._origProductId || '') && curExpKey === origExpKey;
+};
+
+const findDuplicateConflict = (rows, candidateRowId, candidateProductId, candidateRequiresExpiry, candidateExpiry) => {
+  if (!candidateProductId) return null;
+  const candExpKey = getNormalizedExpiryKey(candidateRequiresExpiry, candidateExpiry);
+  if (candidateRequiresExpiry && !candExpKey) return null;
+
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r.productId || r.id === candidateRowId) continue;
+    if (String(r.productId) !== String(candidateProductId)) continue;
+    const rowExpKey = getNormalizedExpiryKey(r._requiresExpiry, r.expiry);
+    if (rowExpKey === candExpKey) {
+      return {
+        conflictRowNum: i + 1,
+        expLabel: formatExpiryDisplayLabel(candidateRequiresExpiry, candidateExpiry)
+      };
+    }
+  }
+  return null;
+};
+
+const validateNewDuplicateEntries = (rows) => {
+  const seenProductExpiries = new Map();
+  const errors = [];
+  const duplicateMessagesByRowId = new Map();
+
+  // Pass 1: Register all preserved existing rows without reporting errors between them
+  rows.forEach((r, idx) => {
+    if (!r.productId || !isPreservedExistingRow(r)) return;
+    const expKey = getNormalizedExpiryKey(r._requiresExpiry, r.expiry);
+    if (r._requiresExpiry && !expKey) return;
+    const key = `${r.productId}__${expKey}`;
+    if (!seenProductExpiries.has(key)) {
+      seenProductExpiries.set(key, idx + 1);
+    }
+  });
+
+  // Pass 2: Validate only new entries (or rows whose product/expiry identity changed)
+  rows.forEach((r, idx) => {
+    if (!r.productId || isPreservedExistingRow(r)) return;
+    const expKey = getNormalizedExpiryKey(r._requiresExpiry, r.expiry);
+    if (r._requiresExpiry && !expKey) return;
+    const key = `${r.productId}__${expKey}`;
+    if (seenProductExpiries.has(key)) {
+      const prevRow = seenProductExpiries.get(key);
+      const expLabel = formatExpiryDisplayLabel(r._requiresExpiry, r.expiry);
+      const msg = `Row ${idx + 1}: Duplicate entry for "${r.productName}" with expiry ${expLabel}. Row ${prevRow} already has this product and expiry.`;
+      errors.push(msg);
+      duplicateMessagesByRowId.set(r.id, msg);
+    } else {
+      seenProductExpiries.set(key, idx + 1);
+    }
+  });
+
+  return { errors, duplicateMessagesByRowId };
+};
+
 const IMPORT_CHUNK = 500;
-const FIELD_ORDER  = ['product', 'expiry', 'qtyIn', 'qtyOut', 'price', 'remarks'];
+const FIELD_ORDER  = ['product', 'expiry', 'qtyIn', 'qtyOut', 'purchasePrice', 'sellingPrice', 'remarks'];
 const MAX_SUGS = 40;
+
+const GRID_COLUMNS = [
+  { key: 'index',         label: '#',                        defaultWidth: 44,  minWidth: 36,  className: 'px-1 py-2.5 text-center text-[var(--ph-text-secondary)]' },
+  { key: 'product',       label: 'Product Name',             defaultWidth: 340, minWidth: 140, className: 'px-2.5 py-2.5 text-left text-[var(--ph-text)]' },
+  { key: 'company',       label: 'Company',                  defaultWidth: 150, minWidth: 85,  className: 'px-2.5 py-2.5 text-left text-[var(--ph-text-secondary)]' },
+  { key: 'type',          label: 'Type',                     defaultWidth: 105, minWidth: 70,  className: 'px-2 py-2.5 text-left text-[var(--ph-text-secondary)]' },
+  { key: 'unit',          label: 'Unit',                     defaultWidth: 75,  minWidth: 55,  className: 'px-2 py-2.5 text-center text-[var(--ph-text-secondary)]' },
+  { key: 'expiry',        label: 'Expiry Date (DD/MM/YYYY)', defaultWidth: 155, minWidth: 120, className: 'px-2.5 py-2.5 text-left text-[var(--ph-text-secondary)]' },
+  { key: 'currentQty',    label: 'Current Qty',              defaultWidth: 95,  minWidth: 75,  className: 'px-2.5 py-2.5 text-right text-[var(--ph-text-secondary)]' },
+  { key: 'qtyIn',         label: 'Qty IN ▲',                 defaultWidth: 95,  minWidth: 75,  className: 'px-2.5 py-2.5 text-right text-emerald-600 dark:text-emerald-400' },
+  { key: 'qtyOut',        label: 'Qty OUT ▼',                defaultWidth: 95,  minWidth: 75,  className: 'px-2.5 py-2.5 text-right text-rose-600 dark:text-rose-400' },
+  { key: 'finalQty',      label: 'Final Qty',                defaultWidth: 95,  minWidth: 75,  className: 'px-2.5 py-2.5 text-right text-amber-600 dark:text-amber-400' },
+  { key: 'purchasePrice', label: 'Purchase Price',           defaultWidth: 110, minWidth: 85,  className: 'px-2.5 py-2.5 text-right text-emerald-700 dark:text-emerald-400' },
+  { key: 'sellingPrice',  label: 'Selling Price',            defaultWidth: 110, minWidth: 85,  className: 'px-2.5 py-2.5 text-right text-[var(--ph-text-secondary)]' },
+  { key: 'remarks',       label: 'Remarks',                  defaultWidth: 160, minWidth: 90,  className: 'px-2.5 py-2.5 text-left text-[var(--ph-text-secondary)]' },
+  { key: 'remove',        label: '✕',                        defaultWidth: 44,  minWidth: 36,  className: 'px-1 py-2.5 text-center text-[var(--ph-text-secondary)]', isLast: true },
+];
 
 /* ─────────────────────────────────────────────────────────────────────────────
    FUZZY SEARCH — Expiry-Wise Inventory Suggestions
@@ -120,7 +220,7 @@ function fuzzySearch(products, stockMap, query) {
           const expIso = exp.expiry ? moment(exp.expiry).format('YYYY-MM-DD') : '';
           const expLabel = exp.expiryFormatted || (exp.expiry ? moment(exp.expiry).format('DD/MM/YYYY') : 'No Expiry');
           const availQty = exp.quantity ?? 0;
-          const unitPrice = authoritativePrice > 0 ? authoritativePrice : (exp.sellingPrice || exp.purchasingPrice || 0);
+          const unitPrice = authoritativePrice > 0 ? authoritativePrice : (exp.sellingPrice || 0);
 
           suggestions.push({
             _sugKey: `${pid}_exp_${expIso || idx}`,
@@ -515,6 +615,8 @@ const GridRow = React.memo(({
   // Final quantity formula: Current Quantity + Quantity In - Quantity Out
   const finalQty = currentStock + inQty - outQty;
   const hasAdjust = inQty > 0 || outQty > 0;
+  const hasDuplicate = Boolean(row._duplicateError);
+  const isEditingProduct = !row.productId || (isFocused && activeCell === 'product');
 
   const cellCls = (field) =>
     `w-full h-8 px-2 text-xs bg-transparent focus:outline-none focus:bg-[var(--ph-teal)]/10 border-0 focus:ring-1 focus:ring-[var(--ph-teal)] rounded transition-colors ${
@@ -522,48 +624,82 @@ const GridRow = React.memo(({
     }`;
 
   return (
-    <tr className={`border-b border-[var(--ph-border)]/70 ${hasAdjust ? 'bg-amber-50/20 dark:bg-amber-950/20' : rowIdx % 2 === 0 ? 'bg-[var(--ph-surface)]' : 'bg-[var(--ph-surface-2)]/40'} hover:bg-[var(--ph-surface-2)] transition-colors`}>
+    <tr
+      title={hasDuplicate ? row._duplicateError : undefined}
+      className={`border-b border-[var(--ph-border)]/70 ${
+        hasDuplicate
+          ? 'bg-rose-50/70 dark:bg-rose-950/35 ring-1 ring-inset ring-rose-300 dark:ring-rose-800'
+          : hasAdjust
+          ? 'bg-amber-50/20 dark:bg-amber-950/20'
+          : rowIdx % 2 === 0
+          ? 'bg-[var(--ph-surface)]'
+          : 'bg-[var(--ph-surface-2)]/40'
+      } hover:bg-[var(--ph-surface-2)] transition-colors`}
+    >
 
       {/* # */}
-      <td className="w-10 px-1 text-center text-[10px] text-[var(--ph-text-secondary)] font-mono select-none border-r border-[var(--ph-border)]/70">
+      <td className="px-1 text-center text-[10px] text-[var(--ph-text-secondary)] font-mono select-none border-r border-[var(--ph-border)]/70 align-middle">
         {rowIdx + 1}
       </td>
 
       {/* PRODUCT */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[280px]">
+      <td className="relative border-r border-[var(--ph-border)]/70 align-middle">
+        {!isEditingProduct && (
+          <div
+            title={row.productName || row._query || ''}
+            className="px-2.5 py-1.5 text-xs font-semibold text-[var(--ph-text)] whitespace-normal break-words leading-snug cursor-text select-text"
+          >
+            {row._query || row.productName}
+          </div>
+        )}
         <input
           ref={isFocused ? inputRef : null}
           type="text"
           value={row._query}
+          title={row.productName || row._query || ''}
           data-row-id={row.id} data-field="product"
           placeholder={row.productId ? '' : 'Search medication…'}
           autoComplete="off"
           onFocus={()    => { onCellFocus(row.id, 'product'); onQueryChange(row.id, row._query, true); }}
           onChange={(e)  => onQueryChange(row.id, e.target.value, false)}
           onKeyDown={(e) => onKeyDownProduct(e, row.id)}
-          className="w-full h-8 px-2.5 text-xs font-semibold bg-transparent focus:outline-none
-                     focus:bg-[var(--ph-teal)]/10 focus:ring-1 focus:ring-[var(--ph-teal)] rounded transition-colors
-                     text-[var(--ph-text)] placeholder:text-[var(--ph-muted)] placeholder:font-normal"
+          className={
+            isEditingProduct
+              ? `w-full h-8 px-2.5 text-xs font-semibold bg-transparent focus:outline-none
+                 focus:bg-[var(--ph-teal)]/10 focus:ring-1 focus:ring-[var(--ph-teal)] rounded transition-colors
+                 text-[var(--ph-text)] placeholder:text-[var(--ph-muted)] placeholder:font-normal`
+              : 'absolute inset-0 w-full h-full opacity-0 cursor-text'
+          }
         />
       </td>
 
       {/* COMPANY */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[140px]">
-        <div className="px-2.5 py-1 text-xs text-[var(--ph-text-secondary)] truncate">{row.companyName || <span className="text-[var(--ph-muted)]">—</span>}</div>
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
+        <div
+          title={row.companyName || ''}
+          className="px-2.5 py-1 text-xs text-[var(--ph-text-secondary)] truncate"
+        >
+          {row.companyName || <span className="text-[var(--ph-muted)]">—</span>}
+        </div>
       </td>
 
       {/* TYPE */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[95px]">
-        <div className="px-2 py-1 text-xs text-[var(--ph-text-secondary)] truncate">{row.type || <span className="text-[var(--ph-muted)]">—</span>}</div>
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
+        <div
+          title={row.type || ''}
+          className="px-2 py-1 text-xs text-[var(--ph-text-secondary)] truncate"
+        >
+          {row.type || <span className="text-[var(--ph-muted)]">—</span>}
+        </div>
       </td>
 
       {/* UNIT */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[65px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <div className="px-2 py-1 text-xs text-center text-[var(--ph-text)] font-medium">{row.unit || <span className="text-[var(--ph-muted)]">—</span>}</div>
       </td>
 
       {/* EXPIRY */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[145px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <ExpiryInputCell
           row={row}
           cellCls={cellCls}
@@ -574,18 +710,18 @@ const GridRow = React.memo(({
       </td>
 
       {/* CURRENT QTY (read-only display) */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[90px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <div className="px-2.5 py-1 text-xs text-right font-semibold font-mono text-[var(--ph-text)]">
           {row.productId ? currentStock : <span className="text-[var(--ph-muted)]">—</span>}
         </div>
       </td>
 
       {/* QTY IN */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[95px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <input
           type="number" min="0" placeholder="0"
           value={row.qtyIn}
-          disabled={!row.productId}
+          disabled={!row.productId || hasDuplicate}
           data-row-id={row.id} data-field="qtyIn"
           onFocus={(e) => { onCellFocus(row.id, 'qtyIn'); e.target.select(); }}
           onChange={(e) => onCellChange(row.id, 'qtyIn', e.target.value)}
@@ -595,11 +731,11 @@ const GridRow = React.memo(({
       </td>
 
       {/* QTY OUT */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[95px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <input
           type="number" min="0" placeholder="0"
           value={row.qtyOut}
-          disabled={!row.productId}
+          disabled={!row.productId || hasDuplicate}
           data-row-id={row.id} data-field="qtyOut"
           onFocus={(e) => { onCellFocus(row.id, 'qtyOut'); e.target.select(); }}
           onChange={(e) => onCellChange(row.id, 'qtyOut', e.target.value)}
@@ -609,7 +745,7 @@ const GridRow = React.memo(({
       </td>
 
       {/* FINAL QTY (computed) */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[95px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <div className="px-2 py-1 text-xs text-right font-bold font-mono">
           {row.productId ? (
             <span className={`px-2 py-0.5 rounded font-mono font-bold text-xs inline-block ${
@@ -627,23 +763,38 @@ const GridRow = React.memo(({
         </div>
       </td>
 
-      {/* UNIT PRICE */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[95px]">
+      {/* PURCHASE PRICE */}
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <input
           type="number" min="0" step="0.01"
-          placeholder={row.price ? Number(row.price).toFixed(2) : '0.00'}
-          value={row.price}
+          placeholder="0.00"
+          value={row.purchasePrice}
           disabled={!row.productId}
-          data-row-id={row.id} data-field="price"
-          onFocus={(e) => { onCellFocus(row.id, 'price'); e.target.select(); }}
-          onChange={(e) => onCellChange(row.id, 'price', e.target.value)}
-          onKeyDown={(e) => onCellKeyDown(e, row.id, 'price')}
-          className={`${cellCls('price')} text-right font-mono text-[var(--ph-text)] disabled:text-[var(--ph-muted)]`}
+          data-row-id={row.id} data-field="purchasePrice"
+          onFocus={(e) => { onCellFocus(row.id, 'purchasePrice'); e.target.select(); }}
+          onChange={(e) => onCellChange(row.id, 'purchasePrice', e.target.value)}
+          onKeyDown={(e) => onCellKeyDown(e, row.id, 'purchasePrice')}
+          className={`${cellCls('purchasePrice')} text-right font-mono text-emerald-700 dark:text-emerald-300 disabled:text-[var(--ph-muted)]`}
+        />
+      </td>
+
+      {/* SELLING PRICE */}
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
+        <input
+          type="number" min="0" step="0.01"
+          placeholder={row.sellingPrice ? Number(row.sellingPrice).toFixed(2) : '0.00'}
+          value={row.sellingPrice}
+          disabled={!row.productId}
+          data-row-id={row.id} data-field="sellingPrice"
+          onFocus={(e) => { onCellFocus(row.id, 'sellingPrice'); e.target.select(); }}
+          onChange={(e) => onCellChange(row.id, 'sellingPrice', e.target.value)}
+          onKeyDown={(e) => onCellKeyDown(e, row.id, 'sellingPrice')}
+          className={`${cellCls('sellingPrice')} text-right font-mono text-[var(--ph-text)] disabled:text-[var(--ph-muted)]`}
         />
       </td>
 
       {/* REMARKS */}
-      <td className="border-r border-[var(--ph-border)]/70 min-w-[150px]">
+      <td className="border-r border-[var(--ph-border)]/70 align-middle">
         <input
           type="text"
           placeholder="Optional…"
@@ -658,7 +809,7 @@ const GridRow = React.memo(({
       </td>
 
       {/* DELETE */}
-      <td className="text-center w-10">
+      <td className="text-center align-middle">
         <button
           type="button"
           onClick={() => onRemove(row.id)}
@@ -940,11 +1091,76 @@ const StockAdjustment = () => {
 
   // Keep refs up to date on every render
   activeSugRef.current = activeSug;
+  const gridRowsRef = useRef(gridRows);
+  gridRowsRef.current = gridRows;
 
   // ── UI STATE ──────────────────────────────────────────────────────────────
   const [loading, setLoading] = useState(false);
   const [alert,   setAlert]   = useState({ show: false, message: '', type: '' });
   const [importProgress, setImportProgress] = useState(null);
+  const [validationErrors, setValidationErrors] = useState([]);
+
+  const showAlert = useCallback((msg, type) => {
+    setAlert({ show: true, message: msg, type });
+    setTimeout(() => setAlert({ show: false, message: '', type: '' }), 4500);
+  }, []);
+
+  // ── COLUMN RESIZING STATE ─────────────────────────────────────────────────
+  const [colWidths, setColWidths] = useState(() =>
+    GRID_COLUMNS.reduce((acc, c) => ({ ...acc, [c.key]: c.defaultWidth }), {})
+  );
+  const [resizingCol, setResizingCol] = useState(null);
+  const resizeStateRef = useRef(null);
+
+  const totalTableWidth = useMemo(
+    () => GRID_COLUMNS.reduce((sum, c) => sum + (colWidths[c.key] ?? c.defaultWidth), 0),
+    [colWidths]
+  );
+
+  const handleResizeStart = useCallback((e, col) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startWidth = colWidths[col.key] ?? col.defaultWidth;
+    resizeStateRef.current = { key: col.key, startX, startWidth, minWidth: col.minWidth };
+    setResizingCol(col.key);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  }, [colWidths]);
+
+  const handleResizeDoubleClick = useCallback((e, col) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setColWidths(prev => ({ ...prev, [col.key]: col.defaultWidth }));
+  }, []);
+
+  useEffect(() => {
+    if (!resizingCol) return;
+
+    const handleMouseMove = (e) => {
+      const state = resizeStateRef.current;
+      if (!state) return;
+      const delta = e.clientX - state.startX;
+      const newWidth = Math.max(state.minWidth, Math.round(state.startWidth + delta));
+      setColWidths(prev => (prev[state.key] === newWidth ? prev : { ...prev, [state.key]: newWidth }));
+    };
+
+    const handleMouseUp = () => {
+      resizeStateRef.current = null;
+      setResizingCol(null);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    window.addEventListener('mousemove', handleMouseMove);
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mouseup', handleMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [resizingCol]);
 
   const accessToken     = getToken();
   const productInputRef = useRef(null);
@@ -1006,9 +1222,9 @@ const StockAdjustment = () => {
           const itemExpIso = item.expiry ? moment(item.expiry).format('YYYY-MM-DD') : '';
 
           // Restore exact historical Current Quantity at time of adjustment from saved record
-          const currentQty = item.previousQuantity != null
-            ? Number(item.previousQuantity)
-            : (item.currentQty != null ? Number(item.currentQty) : 0);
+          const currentQty = item.currentQty != null
+            ? Number(item.currentQty)
+            : (item.previousQuantity != null ? Number(item.previousQuantity) : 0);
           const inQty = delta > 0 ? String(delta) : '';
           const outQty = delta < 0 ? String(Math.abs(delta)) : '';
 
@@ -1025,9 +1241,16 @@ const StockAdjustment = () => {
               expiry: itemExpIso,
               expiryLabel: moment(itemExpIso).isValid() ? moment(itemExpIso).format('DD/MM/YYYY') : itemExpIso,
               qty: currentQty,
-              price: item.price || 0
+              price: item.sellingPrice ?? item.price ?? 0
             });
           }
+
+          const loadedPurchase = (item.purchasePrice !== undefined && item.purchasePrice !== null && item.purchasePrice !== '')
+            ? String(item.purchasePrice)
+            : '';
+          const loadedSelling = (item.sellingPrice !== undefined && item.sellingPrice !== null)
+            ? String(item.sellingPrice)
+            : (item.price !== undefined && item.price !== null && item.price !== '' ? String(item.price) : '');
 
           return {
             id: newRowId(),
@@ -1041,18 +1264,24 @@ const StockAdjustment = () => {
             currentQty,
             qtyIn: inQty,
             qtyOut: outQty,
-            price: item.price ? String(item.price) : '',
+            purchasePrice: loadedPurchase,
+            sellingPrice: loadedSelling,
             remarks: item.reason || item.remarks || '',
             _query: item.productName || item.productId?.name || '',
             _showDrop: false,
             _batches: liveBatches,
             _requiresExpiry: item.requiresExpiry !== false,
-            _prevDelta: delta
+            _prevDelta: delta,
+            _origProductId: pid,
+            _origExpiry: itemExpIso,
+            _origCurrentQty: currentQty,
+            _duplicateError: ''
           };
         });
 
         loadedRows.push(emptyRow());
         setGridRows(loadedRows);
+        setValidationErrors([]);
         setLoading(false);
         showAlert(`Document #${doc.docNo} loaded successfully. You are now editing this document.`, 'success');
       })
@@ -1061,13 +1290,14 @@ const StockAdjustment = () => {
         setLoading(false);
         showAlert(err.response?.data?.result || err.message || 'Failed to load document', 'error');
       });
-  }, [accessToken, stockMap]);
+  }, [accessToken, stockMap, showAlert]);
 
   /* ── START NEW DOCUMENT ─────────────────────────────────────────────────── */
   const startNewDocument = () => {
     setIsEditing(false);
     setLoadedDocNo(null);
     setGridRows([emptyRow()]);
+    setValidationErrors([]);
     setDocNote('');
     setDocDate(moment().format('YYYY-MM-DD'));
     axios.get(`${API}/api/stockAdjustment/getStockAdjustmentDocNo`, { headers: { token: accessToken } })
@@ -1109,12 +1339,6 @@ const StockAdjustment = () => {
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
-  /* ── ALERT ─────────────────────────────────────────────────────────────── */
-  const showAlert = (msg, type) => {
-    setAlert({ show: true, message: msg, type });
-    setTimeout(() => setAlert({ show: false, message: '', type: '' }), 4500);
-  };
-
   /* ── FOCUS CELL DOM ────────────────────────────────────────────────────── */
   const focusDom = useCallback((rowId, field, delay = 40) => {
     setTimeout(() => {
@@ -1132,40 +1356,97 @@ const StockAdjustment = () => {
       expiry: b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
       expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
       qty: b.quantity || 0,
-      price: b.purchasingPrice || b.sellingPrice || 0,
+      price: b.sellingPrice || 0,
     }));
 
     const expiryVal = suggestion.expiry || '';
     const currentQty = suggestion.availableQty ?? 0;
-    const priceVal = suggestion.unitPrice ? String(suggestion.unitPrice) : '';
+    const sellingPriceVal = suggestion.unitPrice ? String(suggestion.unitPrice) : '';
 
+    // Immediate duplicate check for new/modified selections before applying
+    const currentRows = gridRowsRef.current;
+    const targetIdx = currentRows.findIndex(r => r.id === rowId);
+    const targetRow = targetIdx !== -1 ? currentRows[targetIdx] : null;
+    const candExpKey = getNormalizedExpiryKey(reqEx, expiryVal);
+    const preservesOriginal = targetRow?._id &&
+      String(targetRow._origProductId || '') === pid &&
+      getNormalizedExpiryKey(reqEx, targetRow._origExpiry) === candExpKey;
+
+    if (!preservesOriginal && (!reqEx || expiryVal)) {
+      const conflict = findDuplicateConflict(currentRows, rowId, pid, reqEx, expiryVal);
+      if (conflict) {
+        const prodTitle = suggestion.name || suggestion.productName || 'Product';
+        const dupMsg = `Row ${targetIdx + 1}: Duplicate entry for "${prodTitle}" with expiry ${conflict.expLabel}. Row ${conflict.conflictRowNum} already has this product and expiry.`;
+        showAlert(dupMsg, 'error');
+        setValidationErrors([dupMsg]);
+        setGridRows(prev => prev.map(r => {
+          if (r.id !== rowId) return r;
+          if (!r._id) {
+            return {
+              ...r,
+              productId: '', productName: '', companyName: '', type: '', unit: '',
+              expiry: '', currentQty: '', qtyIn: '', qtyOut: '',
+              purchasePrice: '', sellingPrice: '', _query: '', _showDrop: false,
+              _batches: [], _requiresExpiry: false, _duplicateError: ''
+            };
+          }
+          return { ...r, _showDrop: false, _query: r.productName || '' };
+        }));
+        setActiveSug(0);
+        activeSugRef.current = 0;
+        setSearchQuery('');
+        setActiveCell('product');
+        focusDom(rowId, 'product');
+        return;
+      }
+    }
+
+    let nextRowsSnapshot = null;
     setGridRows(prev => {
       const idx = prev.findIndex(r => r.id === rowId);
       if (idx === -1) return prev;
       const next = [...prev];
+      const existingRow = next[idx];
+      const preservesSnapshot = Boolean(
+        existingRow._id &&
+        String(existingRow._origProductId || '') === String(pid) &&
+        getNormalizedExpiryKey(reqEx, existingRow._origExpiry) === (reqEx ? expiryVal : '') &&
+        existingRow._origCurrentQty != null
+      );
       next[idx] = {
-        ...next[idx],
+        ...existingRow,
         productId: pid,
         productName: suggestion.name || suggestion.productName || '',
         companyName: suggestion.companyName || '',
         type: suggestion.type || suggestion.category || '',
         unit: suggestion.unit || '',
         expiry: expiryVal,
-        currentQty,
-        qtyIn: '',
-        qtyOut: '',
-        price: priceVal,
-        remarks: next[idx].remarks || '',
+        currentQty: preservesSnapshot ? existingRow._origCurrentQty : currentQty,
+        qtyIn: preservesSnapshot ? existingRow.qtyIn : '',
+        qtyOut: preservesSnapshot ? existingRow.qtyOut : '',
+        purchasePrice: preservesSnapshot ? existingRow.purchasePrice : '',
+        sellingPrice: sellingPriceVal,
+        remarks: existingRow.remarks || '',
         _query: suggestion.name || suggestion.productName || '',
         _showDrop: false,
         _batches: batches,
         _requiresExpiry: reqEx,
-        _prevDelta: 0
+        _prevDelta: preservesSnapshot ? existingRow._prevDelta : 0,
+        _duplicateError: ''
       };
       const isLast = idx === prev.length - 1;
       if (isLast) next.push(emptyRow());
+      nextRowsSnapshot = next;
       return next;
     });
+
+    if (nextRowsSnapshot) {
+      const { errors } = validateNewDuplicateEntries(nextRowsSnapshot);
+      setValidationErrors(errors);
+    } else {
+      setValidationErrors([]);
+    }
+
     setActiveSug(0);
     activeSugRef.current = 0;
     setSearchQuery('');
@@ -1174,69 +1455,100 @@ const StockAdjustment = () => {
     const nextField = (reqEx && !expiryVal) ? 'expiry' : 'qtyIn';
     setActiveCell(nextField);
     focusDom(rowId, nextField);
-  }, [stockMap, focusDom]);
+  }, [stockMap, focusDom, showAlert]);
 
   /* ── EXPIRY CHANGE ─────────────────────────────────────────────────────── */
   const applyExpiry = useCallback((rowId, expiryVal) => {
-    setGridRows(prev => {
-      const idx = prev.findIndex(r => r.id === rowId);
-      if (idx === -1) return prev;
-      const next = [...prev];
-      const row = { ...next[idx] };
-      const stock = stockMap.get(row.productId);
+    const currentRows = gridRowsRef.current;
+    const curIdx = currentRows.findIndex(r => r.id === rowId);
+    if (curIdx === -1) return;
 
-      const parsed = moment(expiryVal, ['YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', 'DDMMYYYY', 'YYYY/MM/DD'], true);
-      const isoExp = parsed.isValid() ? parsed.format('YYYY-MM-DD') : expiryVal;
+    const next = [...currentRows];
+    const row = { ...next[curIdx] };
+    const stock = stockMap.get(row.productId);
+    const parsed = moment(expiryVal, ['YYYY-MM-DD', 'DD/MM/YYYY', 'DD-MM-YYYY', 'DDMMYYYY', 'YYYY/MM/DD'], true);
+    const isoExp = parsed.isValid() ? parsed.format('YYYY-MM-DD') : expiryVal;
 
-      row.expiry = expiryVal;
+    let dupMsg = '';
+    if (row.productId && row._requiresExpiry && parsed.isValid()) {
+      const preservesOriginal = row._id &&
+        String(row._origProductId || '') === String(row.productId) &&
+        getNormalizedExpiryKey(true, row._origExpiry) === isoExp;
+      if (!preservesOriginal) {
+        const conflict = findDuplicateConflict(currentRows, rowId, row.productId, true, isoExp);
+        if (conflict) {
+          dupMsg = `Row ${curIdx + 1}: Duplicate entry for "${row.productName}" with expiry ${conflict.expLabel}. Row ${conflict.conflictRowNum} already has this product and expiry.`;
+          showAlert(dupMsg, 'error');
+        }
+      }
+    }
 
-      if (!row._requiresExpiry) {
-        row.currentQty = stock?.totalQuantity || 0;
-      } else if (isoExp) {
-        // Look up this exact expiry in product's live expiry records
-        const batch = (stock?.expiryArray || []).find(b => {
-          const bExp = b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '';
-          return bExp === isoExp;
-        });
-        if (batch) {
-          row.currentQty = batch.quantity ?? batch.qty ?? 0;
-          if (batch.sellingPrice || batch.purchasingPrice) {
-            row.price = String(batch.sellingPrice || batch.purchasingPrice);
-          }
-        } else {
-          // Newly specified expiry date has 0 existing stock
-          row.currentQty = 0;
+    row.expiry = expiryVal;
+    row._duplicateError = dupMsg;
+
+    const preservesOriginalSnapshot = Boolean(
+      row._id &&
+      String(row._origProductId || '') === String(row.productId) &&
+      row._origCurrentQty != null &&
+      (!row._requiresExpiry || (parsed.isValid() && getNormalizedExpiryKey(true, row._origExpiry) === isoExp))
+    );
+
+    if (preservesOriginalSnapshot) {
+      row.currentQty = row._origCurrentQty;
+    } else if (!row._requiresExpiry) {
+      row.currentQty = stock?.totalQuantity || 0;
+    } else if (isoExp) {
+      const batch = (stock?.expiryArray || []).find(b => {
+        const bExp = b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '';
+        return bExp === isoExp;
+      });
+      if (batch) {
+        row.currentQty = batch.quantity ?? batch.qty ?? 0;
+        if (batch.sellingPrice) {
+          row.sellingPrice = String(batch.sellingPrice);
         }
       } else {
         row.currentQty = 0;
       }
+    } else {
+      row.currentQty = 0;
+    }
 
-      next[idx] = row;
-      return next;
-    });
-  }, [stockMap]);
+    next[curIdx] = row;
+    setGridRows(next);
+    const { errors } = validateNewDuplicateEntries(next);
+    setValidationErrors(errors);
+  }, [stockMap, showAlert]);
 
   /* ── GRID HANDLERS ─────────────────────────────────────────────────────── */
   const handleQueryChange = useCallback((rowId, val, isFocus) => {
     setFocusedRowId(rowId);
     setActiveSug(0);
     activeSugRef.current = 0;
-    setGridRows(prev => {
-      const idx = prev.findIndex(r => r.id === rowId);
-      if (idx === -1) return prev;
-      const next = [...prev];
-      const row  = { ...next[idx] };
-      row._query    = val;
-      row._showDrop = true;
-      if (!val && !isFocus) {
-        row.productId = '';  row.productName = '';
-        row.companyName = ''; row.type = ''; row.unit = '';
-        row.expiry = ''; row.currentQty = ''; row.price = '';
-        row._batches = []; row._requiresExpiry = false;
-      }
-      next[idx] = row;
-      return next;
-    });
+
+    const currentRows = gridRowsRef.current;
+    const idx = currentRows.findIndex(r => r.id === rowId);
+    if (idx === -1) return;
+    const next = [...currentRows];
+    const row = { ...next[idx] };
+    row._query = val;
+    row._showDrop = true;
+    if (!val && !isFocus) {
+      row.productId = ''; row.productName = '';
+      row.companyName = ''; row.type = ''; row.unit = '';
+      row.expiry = ''; row.currentQty = '';
+      row.purchasePrice = ''; row.sellingPrice = '';
+      row._batches = []; row._requiresExpiry = false;
+      row._duplicateError = '';
+    }
+    next[idx] = row;
+    setGridRows(next);
+
+    if (!val && !isFocus) {
+      const { errors } = validateNewDuplicateEntries(next);
+      setValidationErrors(errors);
+    }
+
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => setSearchQuery(val), 250);
   }, []);
@@ -1396,11 +1708,16 @@ const StockAdjustment = () => {
   }, []);
 
   const handleRemoveRow = useCallback((rowId) => {
-    setGridRows(prev => {
-      const next = prev.filter(r => r.id !== rowId);
-      if (next.length === 0) return [emptyRow()];
-      return next;
+    const currentRows = gridRowsRef.current;
+    const filtered = currentRows.filter(r => r.id !== rowId);
+    const next = filtered.length === 0 ? [emptyRow()] : filtered;
+    const { errors, duplicateMessagesByRowId } = validateNewDuplicateEntries(next);
+    const syncedNext = next.map(r => {
+      const dupMsg = duplicateMessagesByRowId.get(r.id) || '';
+      return r._duplicateError === dupMsg ? r : { ...r, _duplicateError: dupMsg };
     });
+    setGridRows(syncedNext);
+    setValidationErrors(errors);
   }, []);
 
   const { filledCount, activeCount } = useMemo(() => {
@@ -1417,8 +1734,6 @@ const StockAdjustment = () => {
   }, [gridRows]);
 
   /* ── SAVE DOCUMENT ──────────────────────────────────────────────────────── */
-  const [validationErrors, setValidationErrors] = useState([]);
-
   const saveDocument = () => {
     const lines = [];
     const errors = [];
@@ -1433,24 +1748,9 @@ const StockAdjustment = () => {
       return;
     }
 
-    // Check for duplicate product + expiry date entries in the same adjustment
-    const seenProductExpiries = new Map();
-    rowsToValidate.forEach((r, idx) => {
-      if (!r.productId) return;
-      const expNorm = r._requiresExpiry
-        ? (moment(r.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).isValid()
-            ? moment(r.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('YYYY-MM-DD')
-            : r.expiry)
-        : 'no-expiry';
-      const key = `${r.productId}__${expNorm}`;
-      if (seenProductExpiries.has(key)) {
-        const prevRow = seenProductExpiries.get(key);
-        const expLabel = r.expiry ? moment(r.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('DD/MM/YYYY') : 'No Expiry';
-        errors.push(`Row ${idx + 1}: Duplicate entry for "${r.productName}" with expiry ${expLabel}. Row ${prevRow} already has this product and expiry.`);
-      } else {
-        seenProductExpiries.set(key, idx + 1);
-      }
-    });
+    // Validate duplicate product + expiry ONLY for new entries (allow existing saved duplicates)
+    const { errors: dupErrors } = validateNewDuplicateEntries(rowsToValidate);
+    errors.push(...dupErrors);
 
     rowsToValidate.forEach((row, idx) => {
       const excelRow = idx + 1;
@@ -1498,9 +1798,17 @@ const StockAdjustment = () => {
         rowHasError = true;
       }
 
-      const price = row.price !== '' && row.price != null ? parseFloat(row.price) : 0;
-      if (price < 0) {
-        errors.push(`Row ${excelRow}: Unit Price cannot be negative.`);
+      const rawPurchase = row.purchasePrice !== '' && row.purchasePrice != null ? String(row.purchasePrice).trim() : '';
+      const purchasePrice = rawPurchase !== '' ? parseFloat(rawPurchase) : null;
+      if (purchasePrice !== null && (Number.isNaN(purchasePrice) || purchasePrice < 0)) {
+        errors.push(`Row ${excelRow}: Purchase Price must be a valid non-negative number.`);
+        rowHasError = true;
+      }
+
+      const rawSelling = row.sellingPrice !== '' && row.sellingPrice != null ? String(row.sellingPrice).trim() : '';
+      const sellingPrice = rawSelling !== '' ? parseFloat(rawSelling) : 0;
+      if (rawSelling !== '' && (Number.isNaN(sellingPrice) || sellingPrice < 0)) {
+        errors.push(`Row ${excelRow}: Selling Price must be a valid non-negative number.`);
         rowHasError = true;
       }
 
@@ -1513,7 +1821,9 @@ const StockAdjustment = () => {
           expiry:        row._requiresExpiry ? moment(row.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('YYYY-MM-DD') : null,
           batchNumber:   '',
           quantityDelta: inQty > 0 ? inQty : -outQty,
-          price,
+          purchasePrice,
+          sellingPrice,
+          price:         sellingPrice,
           reason:        docNote || row.remarks || 'Stock Adjustment',
         };
         if (row._id) {
@@ -1601,21 +1911,22 @@ const StockAdjustment = () => {
       'Current Quantity (Reference)',
       'Quantity In',
       'Quantity Out',
-      'Unit Price',
+      'Purchase Price',
+      'Selling Price',
       'Remarks',
     ];
 
     const sample = [
-      ['Paracetamol 500mg', 'PharmaCo',   'Tablet',  'Box',   '31-12-2026',  100,     20,    0,      2.50,  'Monthly audit correction'],
-      ['Amoxicillin 250mg', 'MediCorp',   'Capsule', 'Strip', '30-06-2025',   50,      0,    5,      4.75,  'Expired batch removal'],
-      ['Ibuprofen 400mg',   'HealthPlus', 'Tablet',  'Pack',  '15-03-2027',  200,     50,    0,      3.00,  'Stock replenishment'],
-      ['Vitamin C 1000mg',  'NutriLab',  'Tablet',  'Bottle','',              0,     100,    0,      1.50,  'New arrival — no expiry'],
-      ['Cough Syrup 100ml', 'PharmaCo',  'Syrup',   'Bottle','20-09-2026',   30,     10,    0,      6.00,  'Quarterly stock check'],
+      ['Paracetamol 500mg', 'PharmaCo',   'Tablet',  'Box',   '31-12-2026',  100,     20,    0,      1.80,  2.50,  'Monthly audit correction'],
+      ['Amoxicillin 250mg', 'MediCorp',   'Capsule', 'Strip', '30-06-2025',   50,      0,    5,      3.20,  4.75,  'Expired batch removal'],
+      ['Ibuprofen 400mg',   'HealthPlus', 'Tablet',  'Pack',  '15-03-2027',  200,     50,    0,      2.10,  3.00,  'Stock replenishment'],
+      ['Vitamin C 1000mg',  'NutriLab',  'Tablet',  'Bottle','',              0,     100,    0,      1.00,  1.50,  'New arrival — no expiry'],
+      ['Cough Syrup 100ml', 'PharmaCo',  'Syrup',   'Bottle','20-09-2026',   30,     10,    0,      4.50,  6.00,  'Quarterly stock check'],
     ];
 
     const wb = XLSX.utils.book_new();
     const ws = XLSX.utils.aoa_to_sheet([headers, ...sample]);
-    const colWidths = [30, 20, 12, 10, 26, 24, 12, 12, 12, 30];
+    const colWidths = [30, 20, 12, 10, 26, 24, 12, 12, 14, 14, 30];
     ws['!cols'] = colWidths.map(wch => ({ wch }));
     XLSX.utils.book_append_sheet(wb, ws, 'Stock Adjustment');
 
@@ -1631,7 +1942,8 @@ const StockAdjustment = () => {
       ['Current Quantity (Reference)', 'Your current stock count — for reference only, not imported.', 'DO NOT EDIT'],
       ['Quantity In',               'Quantity to ADD to stock. Enter 0 or leave blank if not adding.', 'Either Qty In OR Qty Out'],
       ['Quantity Out',              'Quantity to REMOVE from stock. Enter 0 or leave blank if not removing.', 'Either Qty In OR Qty Out'],
-      ['Unit Price',                'Unit cost/selling price. Leave blank if not changing.',     'Optional'],
+      ['Purchase Price',            'Purchase price for this adjustment entry (independent of Stock-In price).', 'Optional'],
+      ['Selling Price',             'Selling price. Leave blank if not changing.',               'Optional'],
       ['Remarks',                   'Reason for adjustment (audit, damage, correction, etc.)',   'Optional'],
       [''],
       ['IMPORTANT RULES:'],
@@ -1648,6 +1960,66 @@ const StockAdjustment = () => {
     XLSX.utils.book_append_sheet(wb, wsInstr, 'Instructions');
 
     XLSX.writeFile(wb, 'stock_adjustment_sample.xlsx');
+  };
+
+  /* ── EXPORT DOCUMENT EXCEL ─────────────────────────────────────────────── */
+  const exportAdjustmentExcel = () => {
+    const activeRows = gridRows.filter(r => r.productId);
+    if (activeRows.length === 0) {
+      showAlert('No adjustment rows to export', 'error');
+      return;
+    }
+
+    const headers = [
+      '#',
+      'Product Name',
+      'Company Name',
+      'Type',
+      'Unit',
+      'Expiry Date (DD-MM-YYYY)',
+      'Current Quantity',
+      'Quantity In',
+      'Quantity Out',
+      'Final Quantity',
+      'Purchase Price',
+      'Selling Price',
+      'Remarks',
+    ];
+
+    const rowsData = activeRows.map((row, idx) => {
+      const curr = parseFloat(row.currentQty) || 0;
+      const inQty = parseFloat(row.qtyIn) || 0;
+      const outQty = parseFloat(row.qtyOut) || 0;
+      const finalQty = curr + inQty - outQty;
+      const expStr = row.expiry && moment(row.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).isValid()
+        ? moment(row.expiry, ['YYYY-MM-DD', 'DD-MM-YYYY', 'DD/MM/YYYY']).format('DD-MM-YYYY')
+        : '';
+      const pPrice = row.purchasePrice !== '' && row.purchasePrice != null ? Number(row.purchasePrice).toFixed(2) : '';
+      const sPrice = row.sellingPrice !== '' && row.sellingPrice != null ? Number(row.sellingPrice).toFixed(2) : '0.00';
+
+      return [
+        idx + 1,
+        row.productName || '',
+        row.companyName || '',
+        row.type || '',
+        row.unit || '',
+        expStr,
+        curr,
+        inQty,
+        outQty,
+        finalQty,
+        pPrice,
+        sPrice,
+        row.remarks || ''
+      ];
+    });
+
+    const wb = XLSX.utils.book_new();
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...rowsData]);
+    ws['!cols'] = [5, 30, 20, 12, 10, 22, 16, 12, 12, 14, 14, 14, 30].map(wch => ({ wch }));
+    XLSX.utils.book_append_sheet(wb, ws, `Adjustment_${docNo}`);
+    XLSX.writeFile(wb, `stock_adjustment_doc_${docNo}_${moment().format('YYYY-MM-DD')}.xlsx`);
+    showAlert(`Document #${docNo} exported to Excel successfully!`, 'success');
   };
 
   /* ── EXCEL IMPORT ──────────────────────────────────────────────────────── */
@@ -1671,17 +2043,21 @@ const StockAdjustment = () => {
       return;
     }
 
+    const sellingPriceColIdx = headerRow.findIndex(h => h.includes('selling price') || h.includes('sale price'));
+    const legacyPriceColIdx = headerRow.findIndex(h => h === 'unit price' || h === 'price');
+
     const colIdx = {
-      name:        headerRow.findIndex(h => h.includes('product')),
-      company:     headerRow.findIndex(h => h.includes('company')),
-      type:        headerRow.findIndex(h => h.includes('type')),
-      unit:        headerRow.findIndex(h => h.includes('unit')),
-      expiry:      headerRow.findIndex(h => h.includes('expiry')),
-      currentQty:  headerRow.findIndex(h => h.includes('current')),
-      qtyIn:       headerRow.findIndex(h => h.includes('quantity in') || h.includes('qty in')),
-      qtyOut:      headerRow.findIndex(h => h.includes('quantity out') || h.includes('qty out')),
-      price:       headerRow.findIndex(h => h.includes('price')),
-      remarks:     headerRow.findIndex(h => h.includes('remark')),
+      name:          headerRow.findIndex(h => h.includes('product')),
+      company:       headerRow.findIndex(h => h.includes('company')),
+      type:          headerRow.findIndex(h => h.includes('type')),
+      unit:          headerRow.findIndex(h => h.includes('unit') && !h.includes('price')),
+      expiry:        headerRow.findIndex(h => h.includes('expiry')),
+      currentQty:    headerRow.findIndex(h => h.includes('current')),
+      qtyIn:         headerRow.findIndex(h => h.includes('quantity in') || h.includes('qty in')),
+      qtyOut:        headerRow.findIndex(h => h.includes('quantity out') || h.includes('qty out')),
+      purchasePrice: headerRow.findIndex(h => h.includes('purchase price') || h.includes('purchasing price') || h.includes('cost price')),
+      sellingPrice:  sellingPriceColIdx >= 0 ? sellingPriceColIdx : legacyPriceColIdx,
+      remarks:       headerRow.findIndex(h => h.includes('remark')),
     };
 
     const dataRows = raw.slice(1).filter(r => r.some(c => c !== ''));
@@ -1714,6 +2090,16 @@ const StockAdjustment = () => {
     let imported = 0, updated = 0, skipped = 0, failed = 0;
     const errors = [];
 
+    // Track existing rows in grid + newly imported rows to prevent duplicate new entries
+    const seenImportKeys = new Map();
+    gridRowsRef.current.forEach((r, idx) => {
+      if (!r.productId) return;
+      const expKey = getNormalizedExpiryKey(r._requiresExpiry, r.expiry);
+      if (r._requiresExpiry && !expKey) return;
+      const key = `${r.productId}__${expKey}`;
+      if (!seenImportKeys.has(key)) seenImportKeys.set(key, idx + 1);
+    });
+
     const processChunk = async (startIdx) => {
       const endIdx = Math.min(startIdx + IMPORT_CHUNK, totalRows);
 
@@ -1725,11 +2111,12 @@ const StockAdjustment = () => {
         const compVal    = String(r[colIdx.company]  ?? '').trim();
         const typeVal    = String(r[colIdx.type]     ?? '').trim();
         const unitVal    = String(r[colIdx.unit]     ?? '').trim();
-        const expiryRaw  = colIdx.expiry >= 0 ? (r[colIdx.expiry] ?? '') : '';
-        const qtyInRaw   = colIdx.qtyIn  >= 0 ? r[colIdx.qtyIn]  : '';
-        const qtyOutRaw  = colIdx.qtyOut >= 0 ? r[colIdx.qtyOut] : '';
-        const priceRaw   = colIdx.price  >= 0 ? r[colIdx.price]  : '';
-        const remarksVal = colIdx.remarks >= 0 ? String(r[colIdx.remarks] ?? '').trim() : '';
+        const expiryRaw       = colIdx.expiry >= 0 ? (r[colIdx.expiry] ?? '') : '';
+        const qtyInRaw        = colIdx.qtyIn  >= 0 ? r[colIdx.qtyIn]  : '';
+        const qtyOutRaw       = colIdx.qtyOut >= 0 ? r[colIdx.qtyOut] : '';
+        const purchaseRaw     = colIdx.purchasePrice >= 0 ? r[colIdx.purchasePrice] : '';
+        const sellingRaw      = colIdx.sellingPrice >= 0 ? r[colIdx.sellingPrice] : '';
+        const remarksVal      = colIdx.remarks >= 0 ? String(r[colIdx.remarks] ?? '').trim() : '';
 
         if (!nameVal) { errors.push({ row: rNo, msg: 'Product Name is required', data: r }); failed++; continue; }
         if (!compVal) { errors.push({ row: rNo, msg: 'Company Name is required', data: r }); failed++; continue; }
@@ -1775,8 +2162,31 @@ const StockAdjustment = () => {
         if (qtyOut < 0) { errors.push({ row: rNo, msg: 'Quantity Out cannot be negative', data: r }); failed++; continue; }
         if (qtyIn > 0 && qtyOut > 0) { errors.push({ row: rNo, msg: 'Cannot have both Qty In and Qty Out', data: r }); failed++; continue; }
 
-        const price = parseFloat(priceRaw) || 0;
-        if (price < 0) { errors.push({ row: rNo, msg: 'Price cannot be negative', data: r }); failed++; continue; }
+        const purchaseStr = purchaseRaw !== '' && purchaseRaw != null ? String(purchaseRaw).trim() : '';
+        let parsedPurchase = '';
+        if (purchaseStr !== '') {
+          const pNum = Number(purchaseStr);
+          if (Number.isNaN(pNum)) {
+            errors.push({ row: rNo, msg: `Invalid Purchase Price "${purchaseStr}"`, data: r }); failed++; continue;
+          }
+          if (pNum < 0) {
+            errors.push({ row: rNo, msg: 'Purchase Price cannot be negative', data: r }); failed++; continue;
+          }
+          parsedPurchase = String(pNum);
+        }
+
+        const sellingStr = sellingRaw !== '' && sellingRaw != null ? String(sellingRaw).trim() : '';
+        let parsedSelling = '';
+        if (sellingStr !== '') {
+          const sNum = Number(sellingStr);
+          if (Number.isNaN(sNum)) {
+            errors.push({ row: rNo, msg: `Invalid Selling Price "${sellingStr}"`, data: r }); failed++; continue;
+          }
+          if (sNum < 0) {
+            errors.push({ row: rNo, msg: 'Selling Price cannot be negative', data: r }); failed++; continue;
+          }
+          parsedSelling = String(sNum);
+        }
 
         const nLow = nameVal.toLowerCase().trim();
         const cLow = compVal.toLowerCase().trim();
@@ -1798,6 +2208,22 @@ const StockAdjustment = () => {
         const pid   = String(product._id);
         const stock = stockMap.get(pid);
         const reqEx = product.requiresExpiry !== false;
+        const expKey = getNormalizedExpiryKey(reqEx, expiryVal);
+        if (!reqEx || expKey) {
+          const dupKey = `${pid}__${expKey}`;
+          if (seenImportKeys.has(dupKey)) {
+            const expLabel = formatExpiryDisplayLabel(reqEx, expiryVal);
+            errors.push({
+              row: rNo,
+              msg: `Duplicate entry for "${product.name || product.productName || nameVal}" with expiry ${expLabel}.`,
+              data: r
+            });
+            failed++;
+            continue;
+          }
+          seenImportKeys.set(dupKey, rNo);
+        }
+
         const batches = (stock?.expiryArray || []).map(b => ({
           expiry:      b.expiry ? moment(b.expiry).format('YYYY-MM-DD') : '',
           expiryLabel: b.expiry ? moment(b.expiry).format('DD/MM/YYYY') : 'No expiry',
@@ -1825,13 +2251,17 @@ const StockAdjustment = () => {
           currentQty,
           qtyIn:    qtyIn  > 0 ? String(qtyIn)  : '',
           qtyOut:   qtyOut > 0 ? String(qtyOut) : '',
-          price:    price > 0  ? String(price)  : '',
+          purchasePrice: parsedPurchase,
+          sellingPrice:  parsedSelling || (product.sellingPrice ? String(product.sellingPrice) : ''),
           remarks:  remarksVal,
           _query:          product.name || product.productName || nameVal,
           _showDrop:       false,
           _batches:        batches,
           _requiresExpiry: reqEx,
-          _prevDelta:      0
+          _prevDelta:      0,
+          _origProductId:  '',
+          _origExpiry:     '',
+          _duplicateError: ''
         });
 
         if (qtyIn > 0 || qtyOut > 0) imported++;
@@ -1980,6 +2410,16 @@ const StockAdjustment = () => {
                 >
                   <Upload className="w-3.5 h-3.5" />
                   Import Excel
+                </button>
+
+                {/* Export Excel */}
+                <button
+                  type="button"
+                  onClick={exportAdjustmentExcel}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-[var(--ph-surface)] hover:bg-[var(--ph-surface-2)] text-[var(--ph-text-secondary)] hover:text-[var(--ph-text)] border border-[var(--ph-border)] rounded-lg text-xs font-medium transition-colors"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                  Export Excel
                 </button>
                 <input
                   ref={fileInputRef}
@@ -2136,22 +2576,46 @@ const StockAdjustment = () => {
 
             {/* Scrollable grid */}
             <div className="overflow-auto max-h-[62vh]" style={{ scrollbarWidth: 'thin' }}>
-              <table className="w-full border-collapse table-fixed text-sm" style={{ minWidth: '1380px' }}>
+              <table
+                className="border-collapse table-fixed text-sm"
+                style={{ width: `${totalTableWidth}px`, minWidth: `${totalTableWidth}px` }}
+              >
+                <colgroup>
+                  {GRID_COLUMNS.map(col => (
+                    <col key={col.key} style={{ width: `${colWidths[col.key] ?? col.defaultWidth}px` }} />
+                  ))}
+                </colgroup>
                 <thead className="sticky top-0 z-20 bg-[var(--ph-surface-2)] text-[var(--ph-text)] border-b border-[var(--ph-border)] shadow-xs">
                   <tr>
-                    <th className="w-10 px-1 py-2.5 text-center text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 text-[var(--ph-text-secondary)]">#</th>
-                    <th className="px-2.5 py-2.5 text-left text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[280px] text-[var(--ph-text)]">Product Name</th>
-                    <th className="px-2.5 py-2.5 text-left text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[140px] text-[var(--ph-text-secondary)]">Company</th>
-                    <th className="px-2 py-2.5 text-left text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[95px] text-[var(--ph-text-secondary)]">Type</th>
-                    <th className="px-2 py-2.5 text-center text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[65px] text-[var(--ph-text-secondary)]">Unit</th>
-                    <th className="px-2.5 py-2.5 text-left text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[145px] text-[var(--ph-text-secondary)]">Expiry Date (DD/MM/YYYY)</th>
-                    <th className="px-2.5 py-2.5 text-right text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[90px] text-[var(--ph-text-secondary)]">Current Qty</th>
-                    <th className="px-2.5 py-2.5 text-right text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[95px] text-emerald-600 dark:text-emerald-400">Qty IN ▲</th>
-                    <th className="px-2.5 py-2.5 text-right text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[95px] text-rose-600 dark:text-rose-400">Qty OUT ▼</th>
-                    <th className="px-2.5 py-2.5 text-right text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[95px] text-amber-600 dark:text-amber-400">Final Qty</th>
-                    <th className="px-2.5 py-2.5 text-right text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[95px] text-[var(--ph-text-secondary)]">Unit Price</th>
-                    <th className="px-2.5 py-2.5 text-left text-[10px] font-bold uppercase tracking-wider border-r border-[var(--ph-border)]/70 min-w-[150px] text-[var(--ph-text-secondary)]">Remarks</th>
-                    <th className="w-10 px-1 py-2.5 text-center text-[10px] font-bold uppercase tracking-wider text-[var(--ph-text-secondary)]">✕</th>
+                    {GRID_COLUMNS.map(col => {
+                      const isResizing = resizingCol === col.key;
+                      return (
+                        <th
+                          key={col.key}
+                          style={{ width: `${colWidths[col.key] ?? col.defaultWidth}px` }}
+                          className={`relative select-none text-[10px] font-bold uppercase tracking-wider ${col.isLast ? '' : 'border-r border-[var(--ph-border)]/70'} ${col.className}`}
+                        >
+                          <span className="block truncate">{col.label}</span>
+                          <div
+                            role="separator"
+                            aria-orientation="vertical"
+                            aria-label={`Resize ${col.label} column`}
+                            title="Drag to resize · Double-click to reset"
+                            onMouseDown={(e) => handleResizeStart(e, col)}
+                            onDoubleClick={(e) => handleResizeDoubleClick(e, col)}
+                            className={`absolute top-0 right-0 h-full w-2 ${col.isLast ? '' : '-mr-1'} z-30 cursor-col-resize group flex items-center justify-center`}
+                          >
+                            <span
+                              className={`w-[2px] h-full transition-colors ${
+                                isResizing
+                                  ? 'bg-[var(--ph-teal)]'
+                                  : 'bg-transparent group-hover:bg-[var(--ph-teal)]/70'
+                              }`}
+                            />
+                          </div>
+                        </th>
+                      );
+                    })}
                   </tr>
                 </thead>
                 <tbody>

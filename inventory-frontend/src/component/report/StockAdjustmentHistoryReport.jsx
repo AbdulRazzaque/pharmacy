@@ -1,7 +1,9 @@
 import React from 'react';
 import axios from 'axios';
-import { Edit, Save, Search, RefreshCw, Trash2, X, Package } from 'lucide-react';
+import { Edit, Save, Search, RefreshCw, Trash2, X, Package, FileSpreadsheet } from 'lucide-react';
 import moment from 'moment';
+import * as XLSX from 'xlsx';
+import { saveAs } from '../../utils/fileDownload';
 import { getToken } from '../../utils/auth';
 
 const PAGE_SIZES = [10, 25, 50, 100];
@@ -68,6 +70,8 @@ const StockAdjustmentHistoryReport = ({
 
   const beginEdit = (row) => {
     const requiresExpiry = getProductRequiresExpiry(row.productId);
+    const sPrice = row.sellingPrice ?? row.price ?? 0;
+    const pPrice = (row.purchasePrice !== undefined && row.purchasePrice !== null) ? row.purchasePrice : '';
     setEditingId(row._id);
     setEditForm({
       documentId: row.documentId,
@@ -75,7 +79,9 @@ const StockAdjustmentHistoryReport = ({
       quantityDelta: row.adjustedQuantity || 0,
       expiry: row.expiry ? moment(row.expiry).format('YYYY-MM-DD') : '',
       reason: row.reason || row.note || '',
-      price: row.price || 0,
+      purchasePrice: pPrice,
+      sellingPrice: sPrice,
+      price: sPrice,
       requiresExpiry
     });
   };
@@ -94,11 +100,31 @@ const StockAdjustmentHistoryReport = ({
       window.alert('Quantity must be a non-zero number');
       return;
     }
+    const rawPurchase = editForm.purchasePrice !== '' && editForm.purchasePrice !== null && editForm.purchasePrice !== undefined
+      ? String(editForm.purchasePrice).trim()
+      : '';
+    const parsedPurchase = rawPurchase !== '' ? Number(rawPurchase) : null;
+    if (parsedPurchase !== null && (Number.isNaN(parsedPurchase) || parsedPurchase < 0)) {
+      window.alert('Purchase Price cannot be negative');
+      return;
+    }
+
+    const parsedSelling = editForm.sellingPrice !== '' && editForm.sellingPrice !== null && editForm.sellingPrice !== undefined
+      ? Number(editForm.sellingPrice)
+      : 0;
+    if (Number.isNaN(parsedSelling) || parsedSelling < 0) {
+      window.alert('Selling Price cannot be negative');
+      return;
+    }
+
     setSaving(true);
     axios.put(
       `${process.env.REACT_APP_DEVELOPMENT}/api/stockAdjustment/updateAdjustmentItem`,
       {
         ...editForm,
+        purchasePrice: parsedPurchase,
+        sellingPrice: parsedSelling,
+        price: parsedSelling,
         expiry: editForm.requiresExpiry ? editForm.expiry : null
       },
       { headers: { token: accessToken } }
@@ -112,6 +138,49 @@ const StockAdjustmentHistoryReport = ({
         setSaving(false);
         window.alert(err.response?.data?.result || err.response?.data?.error || err.message || 'Failed to update adjustment');
       });
+  };
+
+  const exportHistoryExcel = () => {
+    const list = filtered && filtered.length > 0 ? filtered : data;
+    if (!list || list.length === 0) return;
+
+    const rows = list.map((row, i) => {
+      const delta = Number(row.adjustedQuantity || 0);
+      const qIn = row.qtyIn !== undefined ? row.qtyIn : (delta > 0 ? delta : 0);
+      const qOut = row.qtyOut !== undefined ? row.qtyOut : (delta < 0 ? Math.abs(delta) : 0);
+      const sPrice = Number(row.sellingPrice ?? row.price ?? 0);
+      const pPrice = (row.purchasePrice !== undefined && row.purchasePrice !== null)
+        ? Number(row.purchasePrice).toFixed(2)
+        : '';
+
+      return {
+        '#': i + 1,
+        'Doc No': row.docNo ?? '',
+        'Adjustment Date': row.adjustmentDate ? moment(row.adjustmentDate).format('DD/MM/YYYY') : '',
+        'Product Name': row.productName || '',
+        'Company Name': row.companyName || '',
+        'Unit': row.unit || '',
+        'Expiry Date': row.expiry ? moment(row.expiry).format('DD/MM/YYYY') : '',
+        'Qty In': qIn,
+        'Qty Out': qOut,
+        'Purchase Price': pPrice,
+        'Selling Price': sPrice.toFixed(2),
+        'Previous Stock': row.previousStock ?? 0,
+        'Updated Stock': row.updatedStock ?? 0,
+        'Remarks': row.reason || row.note || '',
+        'User Name': row.userName || 'N/A',
+      };
+    });
+
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Adjustment History');
+    saveAs(
+      new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      `stock-adjustment-history-${moment().format('YYYY-MM-DD')}.xlsx`
+    );
   };
 
   return (
@@ -212,8 +281,16 @@ const StockAdjustmentHistoryReport = ({
         <div className="reports-card">
           <div className="reports-card-header">
             <div className="reports-card-title">Stock Adjustment Audit Trail</div>
-            <div className="reports-table-toolbar">
+            <div className="reports-table-toolbar flex items-center gap-3">
               <span className="text-sm text-slate-500">{filtered.length} rows</span>
+              <button
+                type="button"
+                className="reports-btn-secondary"
+                onClick={exportHistoryExcel}
+                disabled={filtered.length === 0}
+              >
+                <FileSpreadsheet className="h-4 w-4" /> Excel
+              </button>
             </div>
           </div>
           <div className="reports-card-content">
@@ -222,17 +299,20 @@ const StockAdjustmentHistoryReport = ({
                 <thead>
                   <tr>
                     <th className="col-num">#</th>
+                    <th className="col-docno">Doc No</th>
+                    <th className="col-date">Adjustment Date</th>
                     <th className="col-product">Product Name</th>
                     <th className="col-company">Company Name</th>
                     <th className="col-unit">Unit</th>
-                    <th className="col-date">Adjustment Date</th>
                     <th className="col-expiry">Expiry Date</th>
-                    <th className="col-qty text-right">Adjusted Quantity</th>
-                    <th className="col-price text-right">Price</th>
+                    <th className="col-qty text-right text-emerald-700">Qty In</th>
+                    <th className="col-qty text-right text-rose-700">Qty Out</th>
+                    <th className="col-price text-right text-emerald-700">Purchase Price</th>
+                    <th className="col-price text-right">Selling Price</th>
                     <th className="col-qty text-right">Previous Stock</th>
                     <th className="col-qty text-right">Updated Stock</th>
-                    <th className="col-docno">Doc Number / Ref</th>
-                    <th className="min-w-[120px]">User Name</th>
+                    <th className="min-w-[140px]">Remarks</th>
+                    <th className="min-w-[110px]">User Name</th>
                     <th className="min-w-[90px] text-center">Action</th>
                   </tr>
                 </thead>
@@ -240,13 +320,20 @@ const StockAdjustmentHistoryReport = ({
                   {paginated.map((row, i) => {
                     const idx = (page - 1) * pageSize + i + 1;
                     const isEditing = editingId === row._id;
+                    const delta = Number(row.adjustedQuantity || 0);
+                    const qtyIn = row.qtyIn !== undefined ? row.qtyIn : (delta > 0 ? delta : 0);
+                    const qtyOut = row.qtyOut !== undefined ? row.qtyOut : (delta < 0 ? Math.abs(delta) : 0);
+                    const hasPurchase = row.purchasePrice !== undefined && row.purchasePrice !== null;
+                    const sellingVal = row.sellingPrice ?? row.price ?? 0;
+
                     return (
                       <tr key={row._id || idx}>
                         <td className="col-num font-mono text-slate-500">{idx}</td>
+                        <td className="col-docno font-mono font-semibold">#{row.docNo ?? '-'}</td>
+                        <td className="col-date">{row.adjustmentDate ? moment(row.adjustmentDate).format('DD/MM/YYYY') : '-'}</td>
                         <td className="col-product font-semibold text-[var(--ph-text)]">{row.productName || '-'}</td>
                         <td className="col-company text-[var(--ph-text-secondary)]">{row.companyName || '-'}</td>
                         <td className="col-unit text-[var(--ph-text-secondary)]">{row.unit || '-'}</td>
-                        <td className="col-date">{row.adjustmentDate ? moment(row.adjustmentDate).format('DD/MM/YYYY') : '-'}</td>
                         <td className="col-expiry">
                           {isEditing ? (
                             editForm.requiresExpiry ? (
@@ -265,48 +352,82 @@ const StockAdjustmentHistoryReport = ({
                             ) : '-'
                           )}
                         </td>
-                        <td className={`col-qty text-right font-mono font-bold ${(isEditing ? Number(editForm.quantityDelta || 0) : row.adjustedQuantity || 0) >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}`}>
-                          {isEditing ? (
+                        {isEditing ? (
+                          <td colSpan={2} className="col-qty text-right font-mono font-bold">
                             <input
                               type="number"
+                              title="Signed quantity (+ for IN, - for OUT)"
                               className="reports-input text-right font-mono"
                               value={editForm.quantityDelta ?? ''}
                               onChange={(e) => setEditForm((f) => ({ ...f, quantityDelta: e.target.value }))}
                             />
+                          </td>
+                        ) : (
+                          <>
+                            <td className="col-qty text-right font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                              {qtyIn > 0 ? `+${qtyIn.toLocaleString()}` : '-'}
+                            </td>
+                            <td className="col-qty text-right font-mono font-bold text-rose-700 dark:text-rose-400">
+                              {qtyOut > 0 ? qtyOut.toLocaleString() : '-'}
+                            </td>
+                          </>
+                        )}
+                        <td className="col-price text-right font-mono">
+                          {isEditing ? (
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.01"
+                              placeholder="0.00"
+                              className="reports-input text-right font-mono"
+                              value={editForm.purchasePrice ?? ''}
+                              onChange={(e) => setEditForm((f) => ({ ...f, purchasePrice: e.target.value }))}
+                            />
                           ) : (
-                            (row.adjustedQuantity || 0) >= 0 ? `+${(row.adjustedQuantity || 0).toLocaleString()}` : (row.adjustedQuantity || 0).toLocaleString()
+                            hasPurchase ? (
+                              <span className="text-emerald-700 dark:text-emerald-400 font-semibold">QR {Number(row.purchasePrice).toFixed(2)}</span>
+                            ) : (
+                              <span className="text-slate-400">-</span>
+                            )
                           )}
                         </td>
                         <td className="col-price text-right font-mono">
                           {isEditing ? (
                             <input
                               type="number"
+                              min="0"
+                              step="0.01"
                               className="reports-input text-right font-mono"
-                              value={editForm.price ?? ''}
-                              onChange={(e) => setEditForm((f) => ({ ...f, price: e.target.value }))}
+                              value={editForm.sellingPrice ?? ''}
+                              onChange={(e) => setEditForm((f) => ({ ...f, sellingPrice: e.target.value, price: e.target.value }))}
                             />
                           ) : (
-                            `QR ${(row.price ?? 0).toFixed(2)}`
+                            `QR ${Number(sellingVal).toFixed(2)}`
                           )}
                         </td>
                         <td className="col-qty text-right font-mono text-[var(--ph-text-secondary)]">{(row.previousStock ?? 0).toLocaleString()}</td>
                         <td className="col-qty text-right font-mono font-bold text-[var(--ph-text)]">{(row.updatedStock ?? 0).toLocaleString()}</td>
-                        <td className="col-docno font-mono">{row.docNo ?? '-'}</td>
-                        <td className="min-w-[120px] text-[var(--ph-text-secondary)]">{row.userName || 'N/A'}</td>
+                        <td className="min-w-[140px] text-xs text-[var(--ph-text-secondary)]">
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              className="reports-input"
+                              placeholder="Remarks"
+                              value={editForm.reason || ''}
+                              onChange={(e) => setEditForm((f) => ({ ...f, reason: e.target.value }))}
+                            />
+                          ) : (
+                            row.reason || row.note || '-'
+                          )}
+                        </td>
+                        <td className="min-w-[110px] text-[var(--ph-text-secondary)]">{row.userName || 'N/A'}</td>
                         <td className="min-w-[90px] text-center">
                           {isEditing ? (
-                            <div className="flex gap-2">
-                              <input
-                                type="text"
-                                className="reports-input"
-                                placeholder="Remarks"
-                                value={editForm.reason || ''}
-                                onChange={(e) => setEditForm((f) => ({ ...f, reason: e.target.value }))}
-                              />
-                              <button type="button" className="reports-btn-primary" onClick={saveEdit} disabled={saving}>
+                            <div className="flex gap-1.5 justify-center">
+                              <button type="button" className="reports-btn-primary px-2" onClick={saveEdit} disabled={saving} title="Save">
                                 <Save className="h-4 w-4" />
                               </button>
-                              <button type="button" className="reports-btn-secondary" onClick={cancelEdit} disabled={saving}>
+                              <button type="button" className="reports-btn-secondary px-2" onClick={cancelEdit} disabled={saving} title="Cancel">
                                 <X className="h-4 w-4" />
                               </button>
                             </div>

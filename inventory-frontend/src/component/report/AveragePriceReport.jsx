@@ -74,17 +74,18 @@ const AveragePriceReport = ({
     () => data.reduce((s, r) => s + (r.totalQuantity || 0), 0),
     [data]
   );
-  const overallAvgPrice = useMemo(() => {
-    let totalVal = 0;
-    let totalQty = 0;
-    data.forEach((r) => {
-      const q = r.totalQuantity || 0;
-      const avgP = r.exactAveragePrice ?? r.averagePurchasePrice ?? 0;
-      totalQty += q;
-      totalVal += q * avgP;
-    });
-    return totalQty > 0 ? totalVal / totalQty : 0;
-  }, [data]);
+  const totalPurchaseValueSum = useMemo(
+    () =>
+      data.reduce((s, r) => {
+        const val = r.exactTotalPurchaseValue ?? r.totalPurchaseValue ?? ((r.totalQuantity || 0) * (r.exactAveragePrice ?? r.averagePurchasePrice ?? 0));
+        return s + Number(val || 0);
+      }, 0),
+    [data]
+  );
+  const overallAvgPrice = useMemo(
+    () => (totalQuantitySum > 0 ? totalPurchaseValueSum / totalQuantitySum : 0),
+    [totalPurchaseValueSum, totalQuantitySum]
+  );
 
   const visibleData = useMemo(
     () => filteredData.slice(0, visibleCount),
@@ -176,14 +177,18 @@ const AveragePriceReport = ({
       {!loading && (
         <>
           {/* Summary KPIs */}
-          <div className="reports-kpi-grid">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
             <div className="reports-kpi-card blue">
               <div className="reports-kpi-label">Total Products</div>
               <div className="reports-kpi-value">{totalProducts}</div>
             </div>
             <div className="reports-kpi-card green">
-              <div className="reports-kpi-label">Total Stock In Quantity</div>
+              <div className="reports-kpi-label">Total Purchase Quantity</div>
               <div className="reports-kpi-value">{totalQuantitySum.toLocaleString()}</div>
+            </div>
+            <div className="reports-kpi-card blue">
+              <div className="reports-kpi-label">Total Purchase Value</div>
+              <div className="reports-kpi-value">{formatCurrency(totalPurchaseValueSum)}</div>
             </div>
             <div className="reports-kpi-card purple">
               <div className="reports-kpi-label">Overall Weighted Avg Price</div>
@@ -329,14 +334,14 @@ const AveragePriceReport = ({
                 <Info className="h-5 w-5 text-blue-600 mt-0.5 shrink-0" />
                 <div className="space-y-1 text-sm">
                   <div className="font-semibold text-blue-950">
-                    Weighted Average Purchase Price Formula:
+                    Weighted Average Purchase Price Formula (Stock-In + Stock Adjustment):
                   </div>
                   <div className="font-mono text-xs bg-white/70 px-2 py-1 rounded border border-blue-200 inline-block">
-                    Average Purchase Price = Total Purchase Value ÷ Total Quantity
+                    Average Purchase Price = Total Purchase Value ÷ Total Purchase Quantity
                   </div>
                   {selectedProduct.totalQuantity > 0 && (
                     <div className="text-xs font-medium text-blue-900 mt-1">
-                      Calculation: {formatCurrency(selectedProduct.totalPurchaseValue || 0)} ÷ {selectedProduct.totalQuantity} ={' '}
+                      Calculation: {formatCurrency(selectedProduct.exactTotalPurchaseValue ?? selectedProduct.totalPurchaseValue ?? 0)} ÷ {selectedProduct.totalQuantity} ={' '}
                       <span className="font-bold text-green-700 bg-green-50 px-1.5 py-0.5 rounded border border-green-200">
                         {formatCurrency(selectedProduct.averagePurchasePrice)}
                       </span>
@@ -351,7 +356,7 @@ const AveragePriceReport = ({
                   <Package className="h-10 w-10 text-muted-foreground mx-auto mb-2" />
                   <p className="font-medium text-muted-foreground">No purchase history available</p>
                   <p className="text-xs text-muted-foreground mt-1">
-                    No Stock In transactions have been recorded for this product yet.
+                    No Stock-In or qualifying Stock Adjustment purchase transactions have been recorded for this product yet.
                   </p>
                 </div>
               ) : (
@@ -359,9 +364,10 @@ const AveragePriceReport = ({
                   <table className="reports-table w-full">
                     <thead className="bg-muted/50">
                       <tr>
-                        <th style={{ width: '50px' }}>#</th>
-                        <th>Purchase Date</th>
-                        <th>Supplier</th>
+                        <th style={{ width: '45px' }}>#</th>
+                        <th>Source</th>
+                        <th>Date</th>
+                        <th>Supplier / Document</th>
                         <th className="text-right">Purchase Price</th>
                         <th className="text-right">Quantity</th>
                         <th className="text-right">Total Purchase Value</th>
@@ -369,21 +375,41 @@ const AveragePriceReport = ({
                     </thead>
                     <tbody>
                       {selectedProduct.history.map((entry, idx) => {
+                        const isAdjustment = entry.source === 'Stock Adjustment';
                         const rowTotal = entry.totalValue ?? ((entry.quantity || 0) * (entry.purchasingPrice || 0));
+                        const sourceLabel = isAdjustment
+                          ? (entry.docNo ? `Adjustment Doc #${entry.docNo}` : 'Stock Adjustment')
+                          : (entry.supplierName || 'N/A');
                         return (
                           <tr key={entry._id || idx} className="hover:bg-muted/30">
                             <td className="text-muted-foreground">{idx + 1}</td>
+                            <td>
+                              <span
+                                className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
+                                  isAdjustment
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-blue-50 text-blue-800 border-blue-200'
+                                }`}
+                              >
+                                {entry.source || 'Stock-In'}
+                              </span>
+                            </td>
                             <td className="font-medium">
                               {moment(entry.date).format('DD-MM-YYYY hh:mm A')}
                             </td>
-                            <td>{entry.supplierName || 'N/A'}</td>
-                            <td className="text-right font-medium text-blue-700">
+                            <td>
+                              <div>{sourceLabel}</div>
+                              {!isAdjustment && entry.docNo && (
+                                <div className="text-[11px] text-muted-foreground font-mono">Doc #{entry.docNo}</div>
+                              )}
+                            </td>
+                            <td className="text-right font-medium text-blue-700 font-mono">
                               {formatCurrency(entry.purchasingPrice)}
                             </td>
-                            <td className="text-right font-medium">
+                            <td className="text-right font-medium font-mono">
                               {(entry.quantity || 0).toLocaleString()}
                             </td>
-                            <td className="text-right font-bold text-green-700">
+                            <td className="text-right font-bold text-green-700 font-mono">
                               {formatCurrency(rowTotal)}
                             </td>
                           </tr>
@@ -398,7 +424,7 @@ const AveragePriceReport = ({
               {selectedProduct.totalQuantity > 0 && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
                   <div className="p-4 rounded-lg bg-muted/40 border">
-                    <div className="text-xs text-muted-foreground uppercase font-medium">Total Quantity</div>
+                    <div className="text-xs text-muted-foreground uppercase font-medium">Total Purchase Quantity</div>
                     <div className="text-xl font-bold mt-1">
                       {selectedProduct.totalQuantity.toLocaleString()}
                     </div>
@@ -406,11 +432,11 @@ const AveragePriceReport = ({
                   <div className="p-4 rounded-lg bg-muted/40 border">
                     <div className="text-xs text-muted-foreground uppercase font-medium">Total Purchase Value</div>
                     <div className="text-xl font-bold text-blue-700 mt-1">
-                      {formatCurrency(selectedProduct.totalPurchaseValue || 0)}
+                      {formatCurrency(selectedProduct.exactTotalPurchaseValue ?? selectedProduct.totalPurchaseValue ?? 0)}
                     </div>
                   </div>
                   <div className="p-4 rounded-lg bg-green-50 border border-green-200">
-                    <div className="text-xs text-green-800 uppercase font-medium">Average Purchase Price</div>
+                    <div className="text-xs text-green-800 uppercase font-medium">Weighted Average Purchase Price</div>
                     <div className="text-xl font-extrabold text-green-700 mt-1">
                       {formatCurrency(selectedProduct.averagePurchasePrice)}
                     </div>

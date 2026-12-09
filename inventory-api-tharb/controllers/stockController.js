@@ -113,7 +113,7 @@ class stockController {
                     batchNumber: t.batchNumber,
                     price: t.sellingPrice || t.unitCost || 0,
                     sellingPrice: t.sellingPrice || 0,
-                    purchasingPrice: t.unitCost || 0,
+                    purchasingPrice: t.transactionType === "STOCK_ADJUSTMENT" ? (t.purchasePrice != null ? t.purchasePrice : 0) : (t.unitCost || 0),
                     remarks: t.remarks || "",
                     createdAt: t.createdAt,
                     createdBy: t.createdBy,

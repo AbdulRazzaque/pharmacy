@@ -11,6 +11,7 @@ const inventoryTransactionSchema = new mongoose.Schema(
     previousBalance: { type: Number, default: 0 },
     newBalance: { type: Number, default: 0 },
     unitCost: { type: Number, default: 0 },
+    purchasePrice: { type: Number, default: null },
     sellingPrice: { type: Number, default: 0 },
     transactionType: {
       type: String,

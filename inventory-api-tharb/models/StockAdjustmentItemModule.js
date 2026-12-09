@@ -10,8 +10,11 @@ const stockAdjustmentItemSchema = new mongoose.Schema(
     unit: { type: String, default: "" },
     expiry: { type: Date, default: null },
     batchNumber: { type: String, default: "" },
+    purchasePrice: { type: Number, default: null },
+    sellingPrice: { type: Number, default: 0 },
     price: { type: Number, default: 0 },
     quantityDelta: { type: Number, required: true }, // +in, -out
+    currentQty: { type: Number, default: null },
     previousQuantity: { type: Number, default: 0 },
     newQuantity: { type: Number, default: 0 },
     runningBalance: { type: Number, default: 0 },

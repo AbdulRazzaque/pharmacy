@@ -745,7 +745,10 @@ const Reports = () => {
       'Product Name': row.productName || '',
       'Company Name': row.companyName || '',
       'Unit': row.unit || '',
+      'Stock-In Qty': row.stockInQuantity ?? 0,
+      'Adjustment Qty In': row.adjustmentQuantity ?? 0,
       'Total Quantity': row.totalQuantity ?? 0,
+      'Total Purchase Value': Number(row.exactTotalPurchaseValue ?? row.totalPurchaseValue ?? 0).toFixed(2),
       'Average Purchase Price': (row.averagePurchasePrice ?? row.exactAveragePrice ?? 0).toFixed(2),
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
@@ -774,10 +777,11 @@ const Reports = () => {
       row.productName || '',
       row.companyName || '',
       row.totalQuantity ?? 0,
+      `$${Number(row.exactTotalPurchaseValue ?? row.totalPurchaseValue ?? 0).toFixed(2)}`,
       `$${(row.averagePurchasePrice ?? row.exactAveragePrice ?? 0).toFixed(2)}`,
     ]);
     doc.autoTable({
-      head: [['#', 'Product Name', 'Company', 'Total Qty', 'Avg Purchase Price']],
+      head: [['#', 'Product Name', 'Company', 'Total Qty', 'Total Value', 'Avg Purchase Price']],
       body: tableData,
       startY: 22,
       styles: { fontSize: 9 },

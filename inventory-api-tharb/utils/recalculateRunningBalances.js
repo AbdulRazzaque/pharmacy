@@ -40,14 +40,17 @@ const recalculateRunningBalances = async (productId, session = null) => {
         batchNumber: batchKey,
         expiry: normExp,
         quantity: 0,
-        purchasingPrice: t.unitCost || 0,
+        purchasingPrice: t.transactionType === 'STOCK_IN' ? (t.unitCost || 0) : 0,
         sellingPrice: t.sellingPrice || 0
       });
     }
 
     const item = batchMap.get(key);
     item.quantity += t.quantityDelta;
-    if (t.unitCost) item.purchasingPrice = t.unitCost;
+    // Protect Stock-In purchasing price: only STOCK_IN transactions update StockBalance.purchasingPrice
+    if (t.transactionType === 'STOCK_IN' && t.unitCost) {
+      item.purchasingPrice = t.unitCost;
+    }
     if (t.sellingPrice) item.sellingPrice = t.sellingPrice;
   }
 
