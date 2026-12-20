@@ -683,15 +683,46 @@ const reportController = {
 
     async getAveragePriceReport(req, res) {
         try {
-            const products = await Product.find({ isDeleted: { $ne: true } }).sort({ name: 1 }).lean();
-            const txns = await InventoryTransaction.find({ transactionType: 'STOCK_IN' })
-                .sort({ date: 1, createdAt: 1 })
-                .lean();
+            const DISPOSABLE_TYPES = new Set([
+                'disposable', 'b bag', 'catgut', 'surgical suture', 'surgical', 'suture',
+                'tube', 'microscope', 'printer', 'machine', 'non strile', 'trimmer',
+                'cup', 'cover', 'reader', 'kit', 'abdurtype'
+            ]);
+            const isDisposableProduct = (p) => {
+                const t = (p?.type || '').trim().toLowerCase();
+                if (DISPOSABLE_TYPES.has(t)) return true;
+                if (!t) {
+                    return /syringe|needle|cannula|glove|bandage|cotton|catheter|microchip|blade|gauze|mask|iv set|gel tube|edta tube/i.test(p?.name || '');
+                }
+                return false;
+            };
 
-            // Resolve suppliers for StockIn transactions
-            const headers = await StockInHeader.find({})
-                .populate("supplier", "name supplierName companyName")
-                .lean();
+            const [products, txns, stockOutTxns, allAdjTxns, stockBalances, headers] = await Promise.all([
+                Product.find({ isDeleted: { $ne: true } }).sort({ name: 1 }).lean(),
+                InventoryTransaction.find({ transactionType: 'STOCK_IN' }).sort({ date: 1, createdAt: 1 }).lean(),
+                InventoryTransaction.find({ transactionType: 'STOCK_OUT' }).sort({ date: 1, createdAt: 1 }).lean(),
+                InventoryTransaction.find({ transactionType: 'STOCK_ADJUSTMENT' }).sort({ date: 1, createdAt: 1 }).lean(),
+                StockBalance.find({}).lean(),
+                StockInHeader.find({}).populate("supplier", "name supplierName companyName").lean()
+            ]);
+
+            // Determine active report year (explicit req.body.year or latest transaction year, fallback current year)
+            const requestedYear = Number(req.body?.year);
+            let maxYear = 0;
+            [txns, stockOutTxns, allAdjTxns].forEach((arr) => {
+                arr.forEach((t) => {
+                    const dt = t.date || t.createdAt;
+                    if (dt) {
+                        const y = new Date(dt).getUTCFullYear();
+                        if (!Number.isNaN(y) && y > maxYear) maxYear = y;
+                    }
+                });
+            });
+            const reportYear = (!Number.isNaN(requestedYear) && requestedYear >= 2000 && requestedYear <= 2100)
+                ? requestedYear
+                : (maxYear || new Date().getUTCFullYear());
+            const yearStartMs = Date.UTC(reportYear, 0, 1, 0, 0, 0, 0);
+            const yearEndMs = Date.UTC(reportYear, 11, 31, 23, 59, 59, 999);
 
             const supplierMapByDocNo = new Map();
             const supplierMapByHeaderId = new Map();
@@ -847,6 +878,43 @@ const reportController = {
                 });
             });
 
+            // Group Stock-Out transactions by product for monthly OUT & pre-year opening
+            const stockOutByProd = new Map();
+            stockOutTxns.forEach((t) => {
+                const pId = String(t.productId);
+                if (!stockOutByProd.has(pId)) stockOutByProd.set(pId, []);
+                stockOutByProd.get(pId).push(t);
+            });
+
+            // Group all Stock-Adjustment transactions by product for pre-year opening balance
+            const adjByProd = new Map();
+            allAdjTxns.forEach((t) => {
+                const pId = String(t.productId);
+                if (!adjByProd.has(pId)) adjByProd.set(pId, []);
+                adjByProd.get(pId).push(t);
+            });
+
+            // Group live StockBalances by product for Physical Closing Stock & fallback unit price
+            const stockBalByProd = new Map();
+            stockBalances.forEach((b) => {
+                const pId = String(b.productId);
+                if (!stockBalByProd.has(pId)) {
+                    stockBalByProd.set(pId, { qty: 0, posVal: 0, posQty: 0, anyPriceSum: 0, anyPriceCount: 0 });
+                }
+                const sb = stockBalByProd.get(pId);
+                const q = Math.max(0, Number(b.quantity || 0));
+                const pPrice = Number(b.purchasingPrice || 0);
+                sb.qty += q;
+                if (q > 0 && pPrice > 0) {
+                    sb.posVal += q * pPrice;
+                    sb.posQty += q;
+                }
+                if (pPrice > 0) {
+                    sb.anyPriceSum += pPrice;
+                    sb.anyPriceCount += 1;
+                }
+            });
+
             const rows = products.map((p) => {
                 const pId = String(p._id);
                 const totals = productTotalsMap.get(pId) || {
@@ -863,11 +931,117 @@ const reportController = {
 
                 totals.history.sort((a, b) => new Date(a.date || 0).getTime() - new Date(b.date || 0).getTime());
 
+                // Compute Opening Stock (strictly before reportYear) & 12 monthly movements within reportYear
+                let openingPurchaseQty = 0;
+                let openingPurchaseVal = 0;
+                const months = Array.from({ length: 12 }, () => ({
+                    inQty: 0,
+                    inValue: 0,
+                    inUnitPrice: 0,
+                    outQty: 0,
+                    _priceMap: new Map()
+                }));
+
+                // Purchase history entries (STOCK_IN + positive priced STOCK_ADJUSTMENT)
+                let preYearPurchaseNetQty = 0;
+                totals.history.forEach((h) => {
+                    const dtMs = h.date ? new Date(h.date).getTime() : NaN;
+                    if (Number.isNaN(dtMs)) return;
+                    const q = Number(h.quantity || 0);
+                    const pPrice = Number(h.purchasingPrice || 0);
+                    const val = Number(h.totalValue ?? (q * pPrice));
+                    if (dtMs < yearStartMs) {
+                        preYearPurchaseNetQty += q;
+                        if (q > 0 && pPrice > 0) {
+                            openingPurchaseQty += q;
+                            openingPurchaseVal += val;
+                        }
+                    } else if (dtMs <= yearEndMs) {
+                        const mIdx = new Date(dtMs).getUTCMonth();
+                        if (mIdx >= 0 && mIdx < 12) {
+                            months[mIdx].inQty += q;
+                            months[mIdx].inValue += val;
+                            if (q > 0) {
+                                const priceKey = Number(pPrice.toFixed(4));
+                                if (!months[mIdx]._priceMap.has(priceKey)) {
+                                    months[mIdx]._priceMap.set(priceKey, { unitPrice: pPrice, qty: 0, value: 0 });
+                                }
+                                const pb = months[mIdx]._priceMap.get(priceKey);
+                                pb.qty += q;
+                                pb.value += val;
+                            }
+                        }
+                    }
+                });
+
+                // Unpriced adjustments before reportYear (for accurate net opening qty)
+                let preYearUnpricedAdjNet = 0;
+                (adjByProd.get(pId) || []).forEach((t) => {
+                    const dt = t.date || t.createdAt;
+                    const dtMs = dt ? new Date(dt).getTime() : NaN;
+                    if (Number.isNaN(dtMs) || dtMs >= yearStartMs) return;
+                    const delta = Number(t.quantityDelta || 0);
+                    const hasValidPrice = delta > 0 && t.purchasePrice != null && Number(t.purchasePrice) > 0;
+                    if (!hasValidPrice) {
+                        preYearUnpricedAdjNet += delta;
+                    }
+                });
+
+                // Stock-Out movements before & within reportYear
+                let preYearOutQty = 0;
+                (stockOutByProd.get(pId) || []).forEach((t) => {
+                    const dt = t.date || t.createdAt;
+                    const dtMs = dt ? new Date(dt).getTime() : NaN;
+                    if (Number.isNaN(dtMs)) return;
+                    const outQ = Math.abs(Number(t.quantityDelta || 0));
+                    if (dtMs < yearStartMs) {
+                        preYearOutQty += outQ;
+                    } else if (dtMs <= yearEndMs) {
+                        const mIdx = new Date(dtMs).getUTCMonth();
+                        if (mIdx >= 0 && mIdx < 12) {
+                            months[mIdx].outQty += outQ;
+                        }
+                    }
+                });
+
+                const openingQty = Math.max(0, preYearPurchaseNetQty + preYearUnpricedAdjNet - preYearOutQty);
+                const openingUnitPrice = openingPurchaseQty > 0 ? (openingPurchaseVal / openingPurchaseQty) : 0;
+
+                let yearInQty = 0;
+                let yearInVal = 0;
+                let yearOutQty = 0;
+                const cleanMonths = months.map((m) => {
+                    const inUnitPrice = m.inQty > 0 ? (m.inValue / m.inQty) : 0;
+                    yearInQty += m.inQty;
+                    yearInVal += m.inValue;
+                    yearOutQty += m.outQty;
+                    return {
+                        inQty: m.inQty,
+                        inValue: m.inValue,
+                        inUnitPrice,
+                        outQty: m.outQty,
+                        priceBreakdown: Array.from(m._priceMap.values())
+                    };
+                });
+
+                const calculatedClosingQty = openingQty + yearInQty - yearOutQty;
+                const yearWeightedAvg = yearInQty > 0 ? (yearInVal / yearInQty) : averagePurchasePrice;
+
+                const sb = stockBalByProd.get(pId);
+                const physicalClosingQty = sb ? sb.qty : 0;
+                const fallbackUnitPrice = sb
+                    ? (sb.posQty > 0 ? (sb.posVal / sb.posQty) : (sb.anyPriceCount > 0 ? (sb.anyPriceSum / sb.anyPriceCount) : openingUnitPrice))
+                    : openingUnitPrice;
+                const physicalUnitPrice = yearWeightedAvg > 0 ? yearWeightedAvg : fallbackUnitPrice;
+                const category = isDisposableProduct(p) ? 'DISPOSABLE' : 'DRUGS';
+
                 return {
                     _id: p._id,
                     productName: p.name || '',
                     companyName: p.companyName || '',
+                    type: p.type || '',
                     unit: p.unit || '',
+                    category,
                     totalQuantity,
                     stockInQuantity: totals.stockInQty,
                     adjustmentQuantity: totals.adjustmentQty,
@@ -877,7 +1051,19 @@ const reportController = {
                     exactAveragePrice: averagePurchasePrice,
                     totalPurchaseValue: Number(totals.totalVal.toFixed(2)),
                     exactTotalPurchaseValue: totals.totalVal,
-                    history: totals.history
+                    history: totals.history,
+                    valuation: {
+                        reportYear,
+                        category,
+                        openingQty,
+                        openingUnitPrice,
+                        months: cleanMonths,
+                        calculatedClosingQty,
+                        weightedAveragePrice: yearWeightedAvg,
+                        physicalClosingQty,
+                        physicalUnitPrice,
+                        fallbackUnitPrice
+                    }
                 };
             });
 

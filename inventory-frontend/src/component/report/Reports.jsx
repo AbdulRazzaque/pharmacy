@@ -14,6 +14,7 @@ import MonthlyReport from './MonthlyReport';
 import SummaryReport from './SummaryReport';
 import StockAdjustmentHistoryReport from './StockAdjustmentHistoryReport';
 import AveragePriceReport from './AveragePriceReport';
+import exportInventoryValuationExcel from './inventoryValuationExport';
 import { PageHeader } from '../../components/ui/page-header';
 import { Badge } from '../../components/ui/badge';
 import './Reports.css';
@@ -740,27 +741,12 @@ const Reports = () => {
       showAlert('No data to export', 'error');
       return;
     }
-    const rows = list.map((row, i) => ({
-      '#': i + 1,
-      'Product Name': row.productName || '',
-      'Company Name': row.companyName || '',
-      'Unit': row.unit || '',
-      'Stock-In Qty': row.stockInQuantity ?? 0,
-      'Adjustment Qty In': row.adjustmentQuantity ?? 0,
-      'Total Quantity': row.totalQuantity ?? 0,
-      'Total Purchase Value': Number(row.exactTotalPurchaseValue ?? row.totalPurchaseValue ?? 0).toFixed(2),
-      'Average Purchase Price': (row.averagePurchasePrice ?? row.exactAveragePrice ?? 0).toFixed(2),
-    }));
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Average Price Report');
-    saveAs(
-      new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], {
-        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      }),
-      `average-price-report-${moment().format('YYYY-MM-DD')}.xlsx`
-    );
-    showAlert('Excel exported', 'success');
+    const ok = exportInventoryValuationExcel(list);
+    if (ok) {
+      showAlert('Excel exported', 'success');
+    } else {
+      showAlert('No data to export', 'error');
+    }
   };
 
   const exportAveragePricePdf = (dataToExport) => {
