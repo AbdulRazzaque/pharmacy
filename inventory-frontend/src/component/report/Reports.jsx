@@ -59,7 +59,7 @@ const Reports = () => {
   const [searchParams] = useSearchParams();
   const [activeTab, setActiveTab] = useState(TAB_STOCK_IN);
   const isAdmin = useMemo(
-    () => (getUserInfo()?.role || '').toLowerCase() === 'admin',
+    () => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()),
     []
   );
   const [alert, setAlert] = useState({ show: false, message: '', type: '' });

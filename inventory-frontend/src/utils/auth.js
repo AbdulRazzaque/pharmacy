@@ -25,3 +25,17 @@ export const setUserInfo = (user) => {
 export const removeUserInfo = () => {
   localStorage.removeItem('user');
 };
+
+export const getUserRole = (user = getUserInfo()) => {
+  return (user?.role || '').toString().trim().toLowerCase();
+};
+
+export const isSuperAdminRole = (roleOrUser = getUserInfo()) => {
+  const role = typeof roleOrUser === 'string' ? roleOrUser : roleOrUser?.role;
+  return (role || '').toString().trim().toLowerCase() === 'superadmin';
+};
+
+export const isAdminRole = (roleOrUser = getUserInfo()) => {
+  const role = typeof roleOrUser === 'string' ? roleOrUser : roleOrUser?.role;
+  return ['admin', 'superadmin'].includes((role || '').toString().trim().toLowerCase());
+};

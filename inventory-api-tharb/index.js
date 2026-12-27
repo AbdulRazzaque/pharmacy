@@ -26,6 +26,26 @@ mongoose.connect(process.env.MONGODB)
         } catch (syncErr) {
             console.error("Startup syncStockBalancePrices error:", syncErr);
         }
+        try {
+            const User = require('./models/UserModule');
+            const bcrypt = require('bcrypt');
+            const hasSuperAdmin = await User.countDocuments({ role: 'superadmin' });
+            if (hasSuperAdmin === 0) {
+                const existingDefault = await User.findOne({ userName: 'superadmin' });
+                if (!existingDefault) {
+                    const hashedPassword = await bcrypt.hash('superadmin123', 10);
+                    await User.create({
+                        userName: 'superadmin',
+                        password: hashedPassword,
+                        department: 'Pharmacy',
+                        role: 'superadmin'
+                    });
+                    console.log("Default superadmin user seeded (userName: superadmin)");
+                }
+            }
+        } catch (seedErr) {
+            console.error("Startup superadmin seed error:", seedErr);
+        }
     })
     .catch(err => {
         console.log(err)

@@ -62,7 +62,7 @@ const Addproducts = () => {
   const scrollRef = useRef(null);
 
   const accessToken = getToken();
-  const isAdmin = (getUserInfo()?.role || '').toLowerCase() === 'admin';
+  const isAdmin = ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase());
 
   const { register, handleSubmit, reset, setValue, formState: { errors } } = useForm({
     defaultValues: {
@@ -660,7 +660,7 @@ const Addproducts = () => {
                           </span>
                         </TableCell>
                         <TableCell>
-                          <Badge variant={product.createdByRole?.toLowerCase() === 'admin' ? 'teal' : 'default'} className="text-[10px] py-0 uppercase">
+                          <Badge variant={['admin', 'superadmin'].includes(product.createdByRole?.toLowerCase()) ? 'teal' : 'default'} className="text-[10px] py-0 uppercase">
                             {product.createdByRole || '-'}
                           </Badge>
                         </TableCell>

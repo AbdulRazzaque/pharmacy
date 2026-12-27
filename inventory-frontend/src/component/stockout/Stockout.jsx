@@ -76,7 +76,7 @@ const Stockout = () => {
   });
 
   const isAdmin = useMemo(
-    () => (getUserInfo()?.role || '').toLowerCase() === 'admin',
+    () => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()),
     []
   );
 

@@ -44,7 +44,7 @@ const StockInDocExcelEdit = () => {
   const [page, setPage] = useState(1);
   const pageSize = 50;
 
-  const isAdmin = useMemo(() => (getUserInfo()?.role || '').toLowerCase() === 'admin', []);
+  const isAdmin = useMemo(() => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()), []);
   const token = getToken();
 
   // Columns definition based on permissions

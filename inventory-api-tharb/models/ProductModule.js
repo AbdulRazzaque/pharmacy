@@ -10,17 +10,17 @@ const productScheme = new mongoose.Schema({
     sellingPrice: { type: Number, default: 0 },
     requiresExpiry: { type: Boolean, default: true },
     createdBy: { type: mongoose.Types.ObjectId, ref: "User" },
-    createdByRole: { type: String, enum: ['admin', 'user'], default: 'user' },
+    createdByRole: { type: String, enum: ['superadmin', 'admin', 'user'], default: 'user' },
     updatedBy: { type: mongoose.Types.ObjectId, ref: "User" },
-    updatedByRole: { type: String, enum: ['admin', 'user'] },
+    updatedByRole: { type: String, enum: ['superadmin', 'admin', 'user'] },
     deletedBy: { type: mongoose.Types.ObjectId, ref: "User" },
-    deletedByRole: { type: String, enum: ['admin', 'user'] },
+    deletedByRole: { type: String, enum: ['superadmin', 'admin', 'user'] },
     deletedAt: { type: Date, default: null },
     isDeleted: { type: Boolean, default: false },
     history: [{
         action: { type: String, enum: ['created', 'updated', 'deleted'] },
         performedBy: { type: mongoose.Types.ObjectId, ref: "User" },
-        performedByRole: { type: String, enum: ['admin', 'user'] },
+        performedByRole: { type: String, enum: ['superadmin', 'admin', 'user'] },
         timestamp: { type: Date, default: Date.now },
         changes: { type: Object }
     }]

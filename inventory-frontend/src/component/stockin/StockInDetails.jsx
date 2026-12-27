@@ -53,7 +53,7 @@ const StockInDetails = () => {
   const inProductAutocompleteRef = useRef(null);
 
   const isAdmin = useMemo(
-    () => (getUserInfo()?.role || '').toLowerCase() === 'admin',
+    () => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()),
     []
   );
 

@@ -8,7 +8,7 @@ const stockInHeaderSchema = new mongoose.Schema(
     date: { type: Date, required: true, default: Date.now },
     remarks: { type: String, default: "" },
     createdBy: { type: mongoose.Types.ObjectId, ref: "User" },
-    createdByRole: { type: String, enum: ['admin', 'user'], default: 'user' }
+    createdByRole: { type: String, enum: ['superadmin', 'admin', 'user'], default: 'user' }
   },
   { timestamps: true }
 );

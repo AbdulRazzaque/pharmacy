@@ -3,7 +3,7 @@ import { useForm } from 'react-hook-form';
 import { Navigate } from 'react-router-dom';
 import axios from 'axios';
 import moment from 'moment';
-import { getToken, getUserInfo } from '../../utils/auth';
+import { getToken, getUserInfo, isSuperAdminRole } from '../../utils/auth';
 import { Button } from '../../components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '../../components/ui/card';
 import { Input } from '../../components/ui/input';
@@ -18,35 +18,54 @@ import {
   TableHeader, 
   TableRow 
 } from '../../components/ui/table';
-import { Trash2, UserPlus, X } from 'lucide-react';
+import { ShieldCheck, Trash2, UserPlus, X } from 'lucide-react';
+
+const ROLE_BADGE_STYLES = {
+  superadmin: 'bg-purple-100 text-purple-800 border border-purple-200',
+  admin: 'bg-blue-100 text-blue-800',
+  user: 'bg-gray-100 text-gray-800'
+};
+
+const ROLE_LABELS = {
+  superadmin: 'superadmin',
+  admin: 'admin',
+  user: 'user'
+};
 
 const DashboardUsers = () => {
   const [data, setData] = useState([]);
-  const [isValid, setIsValid] = useState(false);
+  const [alertState, setAlertState] = useState({ show: false, variant: 'success', title: '', message: '' });
+  const [updatingRoleId, setUpdatingRoleId] = useState(null);
   const accessToken = getToken();
+  const currentUser = getUserInfo();
+  const isSuperAdmin = isSuperAdminRole(currentUser);
 
   const [arrayId, setArrayId] = useState([]);
   const [flag, setFlag] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const { register, handleSubmit, reset } = useForm();
 
-  const onSubmit = async (data, event) => {
+  const showNotice = (variant, title, message) => {
+    setAlertState({ show: true, variant, title, message });
+    setTimeout(() => {
+      setAlertState((prev) => ({ ...prev, show: false }));
+    }, 3500);
+  };
+
+  const onSubmit = async (formValues) => {
     try {
-      const res = await axios.post(
+      await axios.post(
         `${process.env.REACT_APP_DEVELOPMENT}/api/user/createUser`,
-        data,
+        formValues,
         { headers: { token: `${accessToken}` } }
       );
-      console.log(res, 'res');
       getAllData();
-      setIsValid(true);
-      setTimeout(() => {
-        setIsValid(false);
-      }, 3000);
+      showNotice('success', 'Success!', 'User created successfully!');
       reset();
       setShowForm(false);
     } catch (error) {
-      alert(error);
+      const msg = error?.response?.data || error?.message || 'Failed to create user';
+      showNotice('destructive', 'Error', typeof msg === 'string' ? msg : 'Failed to create user');
     }
   };
 
@@ -56,7 +75,7 @@ const DashboardUsers = () => {
         headers: { token: accessToken }
       })
       .then((res) => {
-        setData(res.data.result);
+        setData(res.data.result || []);
       });
   };
 
@@ -77,12 +96,37 @@ const DashboardUsers = () => {
     }
   };
 
+  const handleRoleChange = async (user, newRole) => {
+    if (!isSuperAdmin || !user?._id || newRole === user.role) return;
+    setUpdatingRoleId(user._id);
+    try {
+      await axios.put(
+        `${process.env.REACT_APP_DEVELOPMENT}/api/user/updateUserRole`,
+        { userId: user._id, role: newRole },
+        { headers: { token: accessToken } }
+      );
+      setData((prev) =>
+        prev.map((u) => (u._id === user._id ? { ...u, role: newRole } : u))
+      );
+      showNotice('success', 'Role Updated', `${user.userName}'s role changed to ${newRole}.`);
+    } catch (error) {
+      const msg = error?.response?.data || error?.message || 'Failed to update user role';
+      showNotice('destructive', 'Role Update Failed', typeof msg === 'string' ? msg : 'Failed to update user role');
+    } finally {
+      setUpdatingRoleId(null);
+    }
+  };
+
   return (
     <div className="dashboard-users">
       <div className="page-header">
         <div>
           <h1 className="page-title">User Management</h1>
-          <p className="page-subtitle">Manage system users and their roles</p>
+          <p className="page-subtitle">
+            {isSuperAdmin
+              ? 'Manage system users and change user roles (Super Admin)'
+              : 'Manage system users and their roles'}
+          </p>
         </div>
         <Button
           onClick={() => setShowForm(!showForm)}
@@ -91,10 +135,10 @@ const DashboardUsers = () => {
         </Button>
       </div>
 
-      {isValid && (
-        <Alert variant="success" className="mb-4">
-          <AlertTitle>Success!</AlertTitle>
-          <AlertDescription>User created successfully!</AlertDescription>
+      {alertState.show && (
+        <Alert variant={alertState.variant} className="mb-4">
+          <AlertTitle>{alertState.title}</AlertTitle>
+          <AlertDescription>{alertState.message}</AlertDescription>
         </Alert>
       )}
 
@@ -149,6 +193,7 @@ const DashboardUsers = () => {
                     {...register('role')}
                     id="role"
                   >
+                    {isSuperAdmin && <option value="superadmin">Super Admin</option>}
                     <option value="admin">Admin</option>
                     <option value="user">User</option>
                   </Select>
@@ -209,39 +254,66 @@ const DashboardUsers = () => {
                 <TableHead>Name</TableHead>
                 <TableHead>Department</TableHead>
                 <TableHead>Role</TableHead>
+                {isSuperAdmin && <TableHead>Change Role</TableHead>}
                 <TableHead>Date</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {data.length > 0 ? (
-                data.map((user, index) => (
-                  <TableRow key={user._id}>
-                    <TableCell>
-                      <input
-                        type="checkbox"
-                        checked={arrayId.includes(user._id)}
-                        onChange={() => handleDelete(user._id)}
-                        className="w-4 h-4 cursor-pointer"
-                      />
-                    </TableCell>
-                    <TableCell>{index + 1}</TableCell>
-                    <TableCell className="font-medium">{user.userName}</TableCell>
-                    <TableCell>{user.department}</TableCell>
-                    <TableCell>
-                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                        user.role === 'admin' ? 'bg-blue-100 text-blue-800' : 'bg-gray-100 text-gray-800'
-                      }`}>
-                        {user.role}
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      {moment.parseZone(user.createdAt).local().format('DD/MM/YY')}
-                    </TableCell>
-                  </TableRow>
-                ))
+                data.map((user, index) => {
+                  const isSelf = String(currentUser?._id || '') === String(user._id);
+                  const disableDelete = isSelf || (!isSuperAdmin && user.role === 'superadmin');
+                  return (
+                    <TableRow key={user._id}>
+                      <TableCell>
+                        <input
+                          type="checkbox"
+                          disabled={disableDelete}
+                          checked={arrayId.includes(user._id)}
+                          onChange={() => handleDelete(user._id)}
+                          className="w-4 h-4 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        />
+                      </TableCell>
+                      <TableCell>{index + 1}</TableCell>
+                      <TableCell className="font-medium">
+                        {user.userName}
+                        {isSelf && (
+                          <span className="ml-2 text-xs text-muted-foreground">(You)</span>
+                        )}
+                      </TableCell>
+                      <TableCell>{user.department}</TableCell>
+                      <TableCell>
+                        <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium ${
+                          ROLE_BADGE_STYLES[user.role] || ROLE_BADGE_STYLES.user
+                        }`}>
+                          {user.role === 'superadmin' && <ShieldCheck className="h-3 w-3" />}
+                          {ROLE_LABELS[user.role] || user.role}
+                        </span>
+                      </TableCell>
+                      {isSuperAdmin && (
+                        <TableCell>
+                          <Select
+                            value={user.role}
+                            disabled={updatingRoleId === user._id || isSelf}
+                            onChange={(e) => handleRoleChange(user, e.target.value)}
+                            className="h-8 w-36 text-xs"
+                            aria-label={`Change role for ${user.userName}`}
+                          >
+                            <option value="superadmin">Super Admin</option>
+                            <option value="admin">Admin</option>
+                            <option value="user">User</option>
+                          </Select>
+                        </TableCell>
+                      )}
+                      <TableCell>
+                        {moment.parseZone(user.createdAt).local().format('DD/MM/YY')}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
               ) : (
                 <TableRow>
-                  <TableCell colSpan={6} className="text-center text-muted-foreground">
+                  <TableCell colSpan={isSuperAdmin ? 7 : 6} className="text-center text-muted-foreground">
                     No users found
                   </TableCell>
                 </TableRow>

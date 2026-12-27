@@ -25,7 +25,7 @@ const StockList = () => {
   const [loading, setLoading] = useState(true);
 
   const isAdmin = useMemo(
-    () => (getUserInfo()?.role || '').toLowerCase() === 'admin',
+    () => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()),
     []
   );
 

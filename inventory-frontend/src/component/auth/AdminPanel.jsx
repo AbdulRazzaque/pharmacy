@@ -3,7 +3,7 @@ import React, { useEffect } from 'react'
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
 import axios from 'axios'
-import { getToken } from '../../utils/auth'
+import { getToken, getUserInfo, isSuperAdminRole } from '../../utils/auth'
 import moment from 'moment'
 import InventoryNavbar from '../Navbar/InventoryNavbar'
 import { Button } from '../../components/ui/button';
@@ -24,7 +24,9 @@ import { Trash2 } from 'lucide-react';
 const AdminPanel = () => {
  const [data, setData] = useState([])
  const [isValid, setIsValid] = useState(false);
-  const accessToken = getToken();
+ const accessToken = getToken();
+ const currentUser = getUserInfo();
+ const isSuperAdmin = isSuperAdminRole(currentUser);
   const [arrayId,setArrayId] = React.useState([])
   const [flag,setFlag] = React.useState(false)
   const { register, handleSubmit, reset } = useForm();
@@ -125,6 +127,7 @@ const handleDelete = (id) => {
                 <div className="space-y-2">
                   <Label htmlFor="role">User Role</Label>
                   <Select {...register("role")} id="role">
+                    {isSuperAdmin && <option value="superadmin">Super Admin</option>}
                     <option value="admin">Admin</option>
                     <option value="user">User</option>
                   </Select>
@@ -183,6 +186,7 @@ const handleDelete = (id) => {
                     <TableHead>Name</TableHead>
                     <TableHead>Department</TableHead>
                     <TableHead>Role</TableHead>
+                    {isSuperAdmin && <TableHead>Change Role</TableHead>}
                     <TableHead>Date</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -193,6 +197,7 @@ const handleDelete = (id) => {
                         <TableCell>
                           <input
                             type="checkbox"
+                            disabled={String(currentUser?._id || '') === String(user._id) || (!isSuperAdmin && user.role === 'superadmin')}
                             checked={arrayId.includes(user._id)}
                             onChange={() => handleDelete(user._id)}
                             className="w-4 h-4 cursor-pointer"
@@ -203,11 +208,41 @@ const handleDelete = (id) => {
                         <TableCell>{user.department}</TableCell>
                         <TableCell>
                           <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                            user.role === 'admin' ? 'bg-blue-100 text-blue-800' : 'bg-gray-100 text-gray-800'
+                            user.role === 'superadmin'
+                              ? 'bg-purple-100 text-purple-800 border border-purple-200'
+                              : user.role === 'admin'
+                                ? 'bg-blue-100 text-blue-800'
+                                : 'bg-gray-100 text-gray-800'
                           }`}>
                             {user.role}
                           </span>
                         </TableCell>
+                        {isSuperAdmin && (
+                          <TableCell>
+                            <Select
+                              value={user.role}
+                              disabled={String(currentUser?._id || '') === String(user._id)}
+                              onChange={async (e) => {
+                                const newRole = e.target.value;
+                                try {
+                                  await axios.put(
+                                    `${process.env.REACT_APP_DEVELOPMENT}/api/user/updateUserRole`,
+                                    { userId: user._id, role: newRole },
+                                    { headers: { token: accessToken } }
+                                  );
+                                  getAllData();
+                                } catch (err) {
+                                  alert(err?.response?.data || 'Failed to update role');
+                                }
+                              }}
+                              className="h-8 w-36 text-xs"
+                            >
+                              <option value="superadmin">Super Admin</option>
+                              <option value="admin">Admin</option>
+                              <option value="user">User</option>
+                            </Select>
+                          </TableCell>
+                        )}
                         <TableCell>
                           {moment.parseZone(user.createdAt).local().format('DD/MM/YY')}
                         </TableCell>
@@ -215,7 +250,7 @@ const handleDelete = (id) => {
                     ))
                   ) : (
                     <TableRow>
-                      <TableCell colSpan={6} className="text-center text-muted-foreground">
+                      <TableCell colSpan={isSuperAdmin ? 7 : 6} className="text-center text-muted-foreground">
                         No users found
                       </TableCell>
                     </TableRow>

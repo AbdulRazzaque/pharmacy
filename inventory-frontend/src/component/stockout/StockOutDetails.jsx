@@ -56,7 +56,7 @@ const StockOutDetails = () => {
   const [locations, setLocations] = useState([]);
 
   const isAdmin = useMemo(
-    () => (getUserInfo()?.role || '').toLowerCase() === 'admin',
+    () => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()),
     []
   );
 

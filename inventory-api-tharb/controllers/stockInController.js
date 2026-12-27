@@ -15,7 +15,7 @@ const {
     findMatchingStockBalance
 } = require("../utils/stockBalanceHelper");
 
-const isAdminRole = (role) => (role || '').toLowerCase() === 'admin';
+const isAdminRole = (role) => ['admin', 'superadmin'].includes((role || '').toLowerCase());
 
 const getPreviewStockInDocNo = async (session = null) => {
     let query = StockInHeader.findOne({ docNo: { $exists: true, $ne: null } }).sort({ docNo: -1 }).select('docNo');

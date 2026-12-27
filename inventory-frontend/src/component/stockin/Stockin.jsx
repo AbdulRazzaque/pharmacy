@@ -44,7 +44,7 @@ const Stockin = () => {
   const editProductAutocompleteRef = useRef(null);
 
   const isAdmin = useMemo(
-    () => (getUserInfo()?.role || '').toLowerCase() === 'admin',
+    () => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()),
     []
   );
 

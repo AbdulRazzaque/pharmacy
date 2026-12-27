@@ -42,7 +42,7 @@ const BulkStockInExcelEditor = () => {
   const [docFilter, setDocFilter] = useState('ALL');
   const [page, setPage] = useState(1);
 
-  const isAdmin = useMemo(() => (getUserInfo()?.role || '').toLowerCase() === 'admin', []);
+  const isAdmin = useMemo(() => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()), []);
   const token = getToken();
 
   const columns = useMemo(() => {

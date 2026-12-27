@@ -4,7 +4,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { storeUserInfo } from '../../store/user/userActions';
 import { connect } from 'react-redux';
-import { setToken, setUserInfo } from '../../utils/auth';
+import { setToken, setUserInfo, isAdminRole } from '../../utils/auth';
 import ThemeToggle from '../../components/ThemeToggle';
 import { 
   ShieldCheck, 
@@ -29,7 +29,7 @@ const AdminLogin = (props) => {
     try {
       await axios.post(`${process.env.REACT_APP_DEVELOPMENT}/api/user/loginUser`, data)
         .then(response => {
-          if (response.data.result.userInfo.role === "admin") {
+          if (isAdminRole(response.data.result.userInfo?.role)) {
             setToken(response.data.result.token);
             setUserInfo(response.data.result.userInfo);
             navigate('/dashboard');

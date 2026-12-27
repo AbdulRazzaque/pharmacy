@@ -7,6 +7,7 @@ import '../../app.css'
 import './navbar.css'
 import logo from '../../images/logo.jpeg';
 import ThemeToggle from '../../components/ThemeToggle';
+import { isAdminRole } from '../../utils/auth';
 
 const InventoryNavbar = (props) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -40,7 +41,7 @@ const InventoryNavbar = (props) => {
               </button>
 
             <div className="hidden md:flex items-center space-x-6">
-              {props.userInfo.role === "admin" && (
+              {isAdminRole(props.userInfo?.role) && (
                 <div className="relative group">
                   <button className="flex items-center space-x-1 font-semibold hover:text-primary">
                     <span>Selection</span>
@@ -82,7 +83,7 @@ const InventoryNavbar = (props) => {
           {/* Mobile menu */}
           {isOpen && (
             <div className="md:hidden pb-4 space-y-2">
-              {props.userInfo.role === "admin" && (
+              {isAdminRole(props.userInfo?.role) && (
                 <>
                   <button
                     onClick={() => toggleDropdown('selection')}

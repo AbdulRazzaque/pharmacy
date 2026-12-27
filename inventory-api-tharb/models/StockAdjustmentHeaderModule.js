@@ -7,7 +7,7 @@ const stockAdjustmentHeaderSchema = new mongoose.Schema(
     note: { type: String, default: "" },
     locationId: { type: mongoose.Types.ObjectId, ref: "Location" },
     createdBy: { type: mongoose.Types.ObjectId, ref: "User" },
-    createdByRole: { type: String, enum: ["admin", "user"], default: "user" }
+    createdByRole: { type: String, enum: ["superadmin", "admin", "user"], default: "user" }
   },
   { timestamps: true }
 );

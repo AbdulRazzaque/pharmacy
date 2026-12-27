@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { getUserInfo } from '../../utils/auth';
+import { getUserInfo, isAdminRole as checkAdminRole } from '../../utils/auth';
 import {
   LayoutDashboard, Package, Users, Truck, MapPin,
   PackagePlus, FileText, PackageMinus, FileX,
@@ -8,7 +8,7 @@ import {
   TrendingUp, PieChart, ShieldCheck
 } from 'lucide-react';
 
-const isAdminRole = () => (getUserInfo()?.role || '').toLowerCase() === 'admin';
+const isAdminRole = () => checkAdminRole();
 
 const NAV_GROUPS = [
   {
