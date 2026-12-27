@@ -763,8 +763,8 @@ const Reports = () => {
       row.productName || '',
       row.companyName || '',
       row.totalQuantity ?? 0,
-      `$${Number(row.exactTotalPurchaseValue ?? row.totalPurchaseValue ?? 0).toFixed(2)}`,
-      `$${(row.averagePurchasePrice ?? row.exactAveragePrice ?? 0).toFixed(2)}`,
+      `QR ${Number(row.exactTotalPurchaseValue ?? row.totalPurchaseValue ?? 0).toFixed(2)}`,
+      `QR ${(row.averagePurchasePrice ?? row.exactAveragePrice ?? 0).toFixed(2)}`,
     ]);
     doc.autoTable({
       head: [['#', 'Product Name', 'Company', 'Total Qty', 'Total Value', 'Avg Purchase Price']],

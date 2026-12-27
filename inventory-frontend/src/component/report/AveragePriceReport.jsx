@@ -96,7 +96,7 @@ const AveragePriceReport = ({
 
   const formatCurrency = (num) => {
     const val = Number(num || 0);
-    return `$${val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return `QR ${val.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   };
 
   return (
