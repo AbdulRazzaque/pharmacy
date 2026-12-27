@@ -259,8 +259,8 @@ const DashboardUsers = () => {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {data.length > 0 ? (
-                data.map((user, index) => {
+              {(isSuperAdmin ? data : data.filter((u) => (u.role || '').toLowerCase() !== 'superadmin')).length > 0 ? (
+                (isSuperAdmin ? data : data.filter((u) => (u.role || '').toLowerCase() !== 'superadmin')).map((user, index) => {
                   const isSelf = String(currentUser?._id || '') === String(user._id);
                   const disableDelete = isSelf || (!isSuperAdmin && user.role === 'superadmin');
                   return (

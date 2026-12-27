@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import axios from 'axios';
-import { useNavigate } from 'react-router-dom';
+import { Navigate, useNavigate } from 'react-router-dom';
 import { Card, CardContent } from '../../components/ui/card';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
@@ -8,7 +8,7 @@ import { Alert, AlertDescription } from '../../components/ui/alert';
 import { ArrowLeft, Save, Trash2, ShieldAlert, RefreshCw, FileSpreadsheet, Search, Plus } from 'lucide-react';
 import ProductDropdownCell from '../../components/ui/ProductDropdownCell';
 import moment from 'moment';
-import { getToken, getUserInfo } from '../../utils/auth';
+import { getToken, getUserInfo, isSuperAdminRole } from '../../utils/auth';
 import { PageHeader } from '../../components/ui/page-header';
 import { Badge } from '../../components/ui/badge';
 
@@ -42,6 +42,7 @@ const BulkStockInExcelEditor = () => {
   const [docFilter, setDocFilter] = useState('ALL');
   const [page, setPage] = useState(1);
 
+  const isSuperAdmin = useMemo(() => isSuperAdminRole(), []);
   const isAdmin = useMemo(() => ['admin', 'superadmin'].includes((getUserInfo()?.role || '').toLowerCase()), []);
   const token = getToken();
 
@@ -152,8 +153,10 @@ const BulkStockInExcelEditor = () => {
   }, [showAlert]);
 
   useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    if (isSuperAdmin) {
+      fetchData();
+    }
+  }, [fetchData, isSuperAdmin]);
 
   // Active (non-deleted) rows
   const activeItems = useMemo(() => items.filter((item) => !item.isDeleted), [items]);
@@ -469,6 +472,10 @@ const BulkStockInExcelEditor = () => {
     () => activeItems.reduce((sum, item) => sum + Number(item.quantity || 0) * Number(item.purchasingPrice || 0), 0),
     [activeItems]
   );
+
+  if (!isSuperAdmin) {
+    return <Navigate to="/dashboard/stockin-docs" replace />;
+  }
 
   return (
     <div className="ph-page space-y-6">

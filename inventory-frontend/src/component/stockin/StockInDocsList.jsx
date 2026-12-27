@@ -7,7 +7,7 @@ import { Input } from '../../components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { Search, FileText, Calendar, User, Package, Hash, Eye, Building2, Plus, ArrowRight, FileSpreadsheet } from 'lucide-react';
 import moment from 'moment';
-import { getToken } from '../../utils/auth';
+import { getToken, isSuperAdminRole } from '../../utils/auth';
 import { PageHeader } from '../../components/ui/page-header';
 import { StatCard } from '../../components/ui/stat-card';
 import { Badge } from '../../components/ui/badge';
@@ -15,6 +15,7 @@ import { EmptyState } from '../../components/ui/empty-state';
 
 const StockInDocsList = () => {
   const navigate = useNavigate();
+  const isSuperAdmin = isSuperAdminRole();
   const [docs, setDocs] = useState([]);
   const [filteredDocs, setFilteredDocs] = useState([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -142,14 +143,16 @@ const StockInDocsList = () => {
                   onClear={() => setSearchQuery('')}
                 />
               </div>
-              <Button
-                size="sm"
-                onClick={() => navigate('/dashboard/stockin-docs/bulk-excel')}
-                className="h-8 text-xs bg-[var(--ph-navy)] hover:bg-[var(--ph-navy-hover)] text-white font-semibold shrink-0"
-              >
-                <FileSpreadsheet className="mr-1.5 h-3.5 w-3.5" />
-                Open All in Excel View
-              </Button>
+              {isSuperAdmin && (
+                <Button
+                  size="sm"
+                  onClick={() => navigate('/dashboard/stockin-docs/bulk-excel')}
+                  className="h-8 text-xs bg-[var(--ph-navy)] hover:bg-[var(--ph-navy-hover)] text-white font-semibold shrink-0"
+                >
+                  <FileSpreadsheet className="mr-1.5 h-3.5 w-3.5" />
+                  Open All in Excel View
+                </Button>
+              )}
             </div>
           </div>
         </CardHeader>

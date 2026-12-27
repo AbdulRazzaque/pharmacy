@@ -191,8 +191,8 @@ const handleDelete = (id) => {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {data.length > 0 ? (
-                    data.map((user, index) => (
+                  {(isSuperAdmin ? data : data.filter((u) => (u.role || '').toLowerCase() !== 'superadmin')).length > 0 ? (
+                    (isSuperAdmin ? data : data.filter((u) => (u.role || '').toLowerCase() !== 'superadmin')).map((user, index) => (
                       <TableRow key={user._id}>
                         <TableCell>
                           <input

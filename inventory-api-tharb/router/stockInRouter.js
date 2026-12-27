@@ -1,6 +1,7 @@
 const express = require('express')
 const router = express.Router();
 const isUserAuth = require("../middlewares/isUserAuth");
+const isSuperAdminAuth = require("../middlewares/isSuperAdminAuth");
 const stockInController = require('../controllers/stockInController');
 
 
@@ -11,10 +12,10 @@ router.post('/getStockInByDocNo',isUserAuth,stockInController.getStockInByDocNo)
 router.post('/deleteStockIn',isUserAuth,stockInController.deleteStockIn)
 router.get('/getStockInDocNo',isUserAuth,stockInController.getStockInDocNo) 
 router.get('/getStockInDocs',isUserAuth,stockInController.getStockInDocs)
-router.get('/getAllStockInBulk',isUserAuth,stockInController.getAllStockInBulk)
+router.get('/getAllStockInBulk',isSuperAdminAuth,stockInController.getAllStockInBulk)
 router.post('/stockInBulkUpdate',isUserAuth,stockInController.bulkUpdate)
-router.post('/stockInBulkUpdateAll',isUserAuth,stockInController.bulkUpdateAll)
-router.put('/bulk-update',isUserAuth,stockInController.bulkUpdateAll)
+router.post('/stockInBulkUpdateAll',isSuperAdminAuth,stockInController.bulkUpdateAll)
+router.put('/bulk-update',isSuperAdminAuth,stockInController.bulkUpdateAll)
 router.post('/stockInUpdateQuantity/:id',isUserAuth,stockInController.stockInUpdateQuantity)
 router.delete('/stockInDelete/:id',stockInController.deleteStockIn);
 router.get('/test-delete-code',function(req,res) {

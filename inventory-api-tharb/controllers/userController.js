@@ -7,7 +7,9 @@ const ALLOWED_ROLES = ['superadmin', 'admin', 'user'];
 
 class UserController{
     async getUser (req,res){
-        User.find({}, '-password')
+        const isSuperAdmin = (req.user?.role || '').toLowerCase() === 'superadmin';
+        const filter = isSuperAdmin ? {} : { role: { $ne: 'superadmin' } };
+        User.find(filter, '-password')
         .then(response=>{
             res.status(200).send({msg:"success",result:response})
         })
