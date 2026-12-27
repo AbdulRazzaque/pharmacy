@@ -84,7 +84,7 @@ const buildFallbackValuation = (row, fallbackYear) => {
     inValue: 0,
     inUnitPrice: 0,
     outQty: 0,
-    _priceMap: new Map(),
+    priceBreakdown: [],
   }));
   (row.history || []).forEach((h) => {
     const dt = h.date ? new Date(h.date) : null;
@@ -96,13 +96,14 @@ const buildFallbackValuation = (row, fallbackYear) => {
     months[m].inQty += q;
     months[m].inValue += v;
     if (q > 0) {
-      const pk = Number(pPrice.toFixed(4));
-      if (!months[m]._priceMap.has(pk)) {
-        months[m]._priceMap.set(pk, { unitPrice: pPrice, qty: 0, value: 0 });
-      }
-      const pb = months[m]._priceMap.get(pk);
-      pb.qty += q;
-      pb.value += v;
+      months[m].priceBreakdown.push({
+        _id: h._id,
+        docNo: h.docNo || h.adjustmentDocNo || '',
+        source: h.source || '',
+        unitPrice: pPrice,
+        qty: q,
+        value: v,
+      });
     }
   });
   let sumInQ = 0;
@@ -116,7 +117,7 @@ const buildFallbackValuation = (row, fallbackYear) => {
       inValue: m.inValue,
       inUnitPrice,
       outQty: m.outQty,
-      priceBreakdown: Array.from(m._priceMap.values()),
+      priceBreakdown: m.priceBreakdown,
     };
   });
   const avg = sumInQ > 0 ? sumInV / sumInQ : Number(row.exactAveragePrice ?? row.averagePurchasePrice ?? 0);

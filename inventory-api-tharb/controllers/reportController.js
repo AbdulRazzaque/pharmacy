@@ -939,7 +939,7 @@ const reportController = {
                     inValue: 0,
                     inUnitPrice: 0,
                     outQty: 0,
-                    _priceMap: new Map()
+                    priceBreakdown: []
                 }));
 
                 // Purchase history entries (STOCK_IN + positive priced STOCK_ADJUSTMENT)
@@ -962,13 +962,14 @@ const reportController = {
                             months[mIdx].inQty += q;
                             months[mIdx].inValue += val;
                             if (q > 0) {
-                                const priceKey = Number(pPrice.toFixed(4));
-                                if (!months[mIdx]._priceMap.has(priceKey)) {
-                                    months[mIdx]._priceMap.set(priceKey, { unitPrice: pPrice, qty: 0, value: 0 });
-                                }
-                                const pb = months[mIdx]._priceMap.get(priceKey);
-                                pb.qty += q;
-                                pb.value += val;
+                                months[mIdx].priceBreakdown.push({
+                                    _id: h._id,
+                                    docNo: h.docNo || h.adjustmentDocNo || '',
+                                    source: h.source || '',
+                                    unitPrice: pPrice,
+                                    qty: q,
+                                    value: val
+                                });
                             }
                         }
                     }
@@ -1020,7 +1021,7 @@ const reportController = {
                         inValue: m.inValue,
                         inUnitPrice,
                         outQty: m.outQty,
-                        priceBreakdown: Array.from(m._priceMap.values())
+                        priceBreakdown: m.priceBreakdown
                     };
                 });
 
