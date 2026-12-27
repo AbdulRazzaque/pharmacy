@@ -26,6 +26,7 @@ import StockAdjustment from "./component/stock/StockAdjustment";
 import Stockoutpdf from "./component/stockout/Stockoutpdf";
 import StockInDocsList from "./component/stockin/StockInDocsList";
 import StockInDocExcelEdit from "./component/stockin/StockInDocExcelEdit";
+import BulkStockInExcelEditor from "./component/stockin/BulkStockInExcelEditor";
 import StockOutDocsList from "./component/stockout/StockOutDocsList";
 import StockOutDocExcelEdit from "./component/stockout/StockOutDocExcelEdit";
 
@@ -58,6 +59,7 @@ function App() {
           <Route path="stock-adjustment" element={<StockAdjustment />} />
           <Route path="reports" element={<Reports />} />
           <Route path="stockin-docs" element={<StockInDocsList />} />
+          <Route path="stockin-docs/bulk-excel" element={<BulkStockInExcelEditor />} />
           <Route path="stockin-docs/:docNo" element={<StockInDocExcelEdit />} />
           <Route path="stockout-docs" element={<StockOutDocsList />} />
           <Route path="stockout-docs/:docNo" element={<StockOutDocExcelEdit />} />

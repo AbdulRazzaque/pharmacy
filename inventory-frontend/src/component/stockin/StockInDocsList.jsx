@@ -5,7 +5,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/ca
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
-import { Search, FileText, Calendar, User, Package, Hash, Eye, Building2, Plus, ArrowRight } from 'lucide-react';
+import { Search, FileText, Calendar, User, Package, Hash, Eye, Building2, Plus, ArrowRight, FileSpreadsheet } from 'lucide-react';
 import moment from 'moment';
 import { getToken } from '../../utils/auth';
 import { PageHeader } from '../../components/ui/page-header';
@@ -130,16 +130,26 @@ const StockInDocsList = () => {
                 {filteredDocs.length} records
               </Badge>
             </div>
-            <div className="relative w-full sm:max-w-xs">
-              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ph-muted)] pointer-events-none" />
-              <Input
-                placeholder="Search Doc #, Supplier, Creator..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-8 h-8 text-xs bg-[var(--ph-surface)] border-[var(--ph-border)]"
-                clearable
-                onClear={() => setSearchQuery('')}
-              />
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+              <div className="relative w-full sm:w-64">
+                <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ph-muted)] pointer-events-none" />
+                <Input
+                  placeholder="Search Doc #, Supplier, Creator..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="pl-8 h-8 text-xs bg-[var(--ph-surface)] border-[var(--ph-border)]"
+                  clearable
+                  onClear={() => setSearchQuery('')}
+                />
+              </div>
+              <Button
+                size="sm"
+                onClick={() => navigate('/dashboard/stockin-docs/bulk-excel')}
+                className="h-8 text-xs bg-[var(--ph-navy)] hover:bg-[var(--ph-navy-hover)] text-white font-semibold shrink-0"
+              >
+                <FileSpreadsheet className="mr-1.5 h-3.5 w-3.5" />
+                Open All in Excel View
+              </Button>
             </div>
           </div>
         </CardHeader>

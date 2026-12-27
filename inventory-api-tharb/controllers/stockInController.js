@@ -153,7 +153,8 @@ const updateStockInItemHelper = async ({
     remarks,
     docNo,
     reqUser,
-    session = null
+    session = null,
+    skipRecalc = false
 }) => {
     const oldProductId = String(item.productId?._id || item.productId);
     const newProductId = (productId && String(productId) !== '') ? String(productId) : oldProductId;
@@ -299,11 +300,15 @@ const updateStockInItemHelper = async ({
         await item.save(session ? { session } : {});
 
         // 6. Recalculate running balances
-        if (productChanged) {
-            await recalculateRunningBalances(oldProductId, session);
+        if (!skipRecalc) {
+            if (productChanged) {
+                await recalculateRunningBalances(oldProductId, session);
+            }
+            await recalculateRunningBalances(newProductId, session);
         }
-        await recalculateRunningBalances(newProductId, session);
+        return [oldProductId, newProductId];
     }
+    return [];
 };
 
 const stockInController = {
@@ -629,6 +634,362 @@ const stockInController = {
             return res.status(200).json({ msg: "success", result: docs });
         } catch (err) {
             return res.status(500).json({ msg: "error", error: err.message });
+        }
+    },
+
+    async getAllStockInBulk(req, res) {
+        try {
+            const [headers, rawItems] = await Promise.all([
+                StockInHeader.find({})
+                    .populate("supplier", "name")
+                    .populate("createdBy", "userName role")
+                    .sort({ docNo: -1 })
+                    .lean(),
+                StockInItem.find({})
+                    .populate("productId", "name companyName type unit sellingPrice purchasingPrice")
+                    .populate("supplier", "name")
+                    .sort({ createdAt: 1 })
+                    .lean()
+            ]);
+
+            const headerMap = new Map();
+            headers.forEach((h) => headerMap.set(String(h._id), h));
+
+            const flatItems = [];
+            let totalQuantity = 0;
+            let totalValue = 0;
+            const docStatsMap = new Map();
+
+            rawItems.forEach((item) => {
+                const header = headerMap.get(String(item.stockInHeaderId));
+                if (!header) return;
+
+                const prod = item.productId && typeof item.productId === 'object' ? item.productId : null;
+                const supp = item.supplier && typeof item.supplier === 'object'
+                    ? item.supplier
+                    : (header.supplier && typeof header.supplier === 'object' ? header.supplier : null);
+
+                const qty = Number(item.quantity || 0);
+                const purch = Number(item.purchasingPrice || 0);
+                const sell = Number(item.sellingPrice || 0);
+
+                totalQuantity += qty;
+                totalValue += qty * purch;
+
+                if (!docStatsMap.has(header.docNo)) {
+                    docStatsMap.set(header.docNo, { itemCount: 0, totalQty: 0, totalVal: 0 });
+                }
+                const ds = docStatsMap.get(header.docNo);
+                ds.itemCount += 1;
+                ds.totalQty += qty;
+                ds.totalVal += qty * purch;
+
+                flatItems.push({
+                    _id: item._id,
+                    stockInHeaderId: header._id,
+                    docNo: header.docNo,
+                    docDate: header.date || header.createdAt,
+                    receivedBy: header.createdBy?.userName || 'System',
+                    supplierDocNo: item.supplierDocNo || header.supplierDocNo || '',
+                    productId: prod?._id || item.productId,
+                    name: prod?.name || '',
+                    companyName: (prod?.companyName && prod.companyName !== '-') ? prod.companyName : (item.companyName || '-'),
+                    unit: item.unit || prod?.unit || '-',
+                    expiry: item.expiry || null,
+                    quantity: qty,
+                    purchasingPrice: purch,
+                    sellingPrice: sell,
+                    supplier: supp?._id || item.supplier || header.supplier?._id || header.supplier || '',
+                    supplierName: supp?.name || '',
+                    remarks: item.remarks || '',
+                    createdAt: item.createdAt
+                });
+            });
+
+            // Sort newest Doc # first, then line item creation order within doc
+            flatItems.sort((a, b) => {
+                if (b.docNo !== a.docNo) return b.docNo - a.docNo;
+                return new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime();
+            });
+
+            const docsList = headers.map((h) => {
+                const ds = docStatsMap.get(h.docNo) || { itemCount: 0, totalQty: 0, totalVal: 0 };
+                return {
+                    _id: h._id,
+                    docNo: h.docNo,
+                    date: h.date || h.createdAt,
+                    supplier: h.supplier || null,
+                    supplierDocNo: h.supplierDocNo || '',
+                    createdBy: h.createdBy?.userName || 'System',
+                    itemCount: ds.itemCount,
+                    totalQty: ds.totalQty,
+                    totalVal: ds.totalVal
+                };
+            });
+
+            return res.status(200).json({
+                msg: "success",
+                result: {
+                    items: flatItems,
+                    docs: docsList,
+                    summary: {
+                        totalDocs: headers.length,
+                        totalItems: flatItems.length,
+                        totalQuantity,
+                        totalValue
+                    }
+                }
+            });
+        } catch (err) {
+            console.error("getAllStockInBulk error:", err);
+            return res.status(500).json({ msg: "error", error: err.message });
+        }
+    },
+
+    async bulkUpdateAll(req, res) {
+        const executeUpdate = async (session) => {
+            const { updates } = req.body || {};
+            if (!Array.isArray(updates) || updates.length === 0) {
+                throw new Error("updates must be a non-empty array");
+            }
+
+            const touchedProductIds = new Set();
+            const headerCache = new Map();
+            let processedCount = 0;
+
+            const resolveHeaderForUpdate = async (update) => {
+                if (update.stockInHeaderId && headerCache.has(String(update.stockInHeaderId))) {
+                    return headerCache.get(String(update.stockInHeaderId));
+                }
+                if (update.docNo && headerCache.has(`doc:${update.docNo}`)) {
+                    return headerCache.get(`doc:${update.docNo}`);
+                }
+
+                let header = null;
+                if (update.stockInHeaderId) {
+                    header = await StockInHeader.findById(update.stockInHeaderId).session(session);
+                }
+                if (!header && update.docNo) {
+                    header = await StockInHeader.findOne({ docNo: Number(update.docNo) }).session(session);
+                }
+                if (!header) {
+                    const parsedDocNo = (update.docNo && !Number.isNaN(Number(update.docNo)))
+                        ? Number(update.docNo)
+                        : await reserveNextStockInDocNo(session);
+                    const arr = await StockInHeader.create(
+                        [{
+                            docNo: parsedDocNo,
+                            supplier: update.supplier || null,
+                            supplierDocNo: update.supplierDocNo || "",
+                            date: update.docDate ? new Date(update.docDate) : new Date(),
+                            createdBy: req.user?._id || null,
+                            createdByRole: req.user?.role || "user"
+                        }],
+                        session ? { session } : {}
+                    );
+                    header = arr[0];
+                    await Sequence.findOneAndUpdate(
+                        { _id: "stockInDocument" },
+                        { $max: { seq: parsedDocNo } },
+                        { upsert: true, session }
+                    );
+                }
+
+                headerCache.set(String(header._id), header);
+                headerCache.set(`doc:${header.docNo}`, header);
+                return header;
+            };
+
+            for (const rawUpdate of updates) {
+                // Support both flat item updates and { documentId, itemId, fieldsToUpdate } shape
+                const fields = rawUpdate.fieldsToUpdate || rawUpdate;
+                const itemId = rawUpdate.itemId || rawUpdate._id;
+                const isNew = !itemId || String(itemId).startsWith("new_");
+                const isDeleted = Boolean(rawUpdate.isDeleted || fields.isDeleted);
+
+                const productId = fields.productId || rawUpdate.productId;
+                const quantity = fields.quantity !== undefined ? Number(fields.quantity) : undefined;
+                const purchasingPrice = fields.purchasingPrice !== undefined
+                    ? Number(fields.purchasingPrice)
+                    : (fields.purchPrice !== undefined ? Number(fields.purchPrice) : undefined);
+                const sellingPrice = fields.sellingPrice !== undefined ? Number(fields.sellingPrice) : undefined;
+                const expiry = fields.expiry !== undefined ? fields.expiry : fields.expiryDate;
+                const supplier = fields.supplier;
+                const supplierDocNo = fields.supplierDocNo;
+                const remarks = fields.remarks;
+
+                if (!isDeleted) {
+                    if (!productId) throw new Error("Product is required for all active rows");
+                    if (quantity === undefined || Number.isNaN(quantity) || quantity <= 0) {
+                        throw new Error("Quantity must be greater than 0");
+                    }
+                    if (purchasingPrice !== undefined && (Number.isNaN(purchasingPrice) || purchasingPrice < 0)) {
+                        throw new Error("Purchasing price cannot be negative");
+                    }
+                    if (sellingPrice !== undefined && (Number.isNaN(sellingPrice) || sellingPrice < 0)) {
+                        throw new Error("Selling price cannot be negative");
+                    }
+                    if (!expiry) throw new Error("Expiry date is required for all active rows");
+                }
+
+                if (isNew) {
+                    if (isDeleted) continue;
+                    const header = await resolveHeaderForUpdate(rawUpdate);
+                    const prod = await Product.findById(productId).session(session);
+                    if (!prod) throw new Error("Selected product not found");
+
+                    const normalizedExp = normalizeExpiryDate(expiry);
+                    const itemArr = await StockInItem.create(
+                        [{
+                            stockInHeaderId: header._id,
+                            productId,
+                            supplier: supplier || header.supplier || null,
+                            supplierDocNo: supplierDocNo || header.supplierDocNo || "",
+                            quantity,
+                            purchasingPrice: purchasingPrice ?? 0,
+                            sellingPrice: sellingPrice ?? 0,
+                            expiry: normalizedExp,
+                            unit: fields.unit || prod.unit || "",
+                            remarks: remarks || ""
+                        }],
+                        session ? { session } : {}
+                    );
+                    const created = itemArr[0];
+
+                    await updateStockBalanceAndTransaction({
+                        productId,
+                        quantityDelta: quantity,
+                        unitCost: purchasingPrice ?? 0,
+                        sellingPrice: sellingPrice ?? 0,
+                        expiry: normalizedExp,
+                        batchNumber: (fields.batchNumber || "").trim(),
+                        transactionType: "STOCK_IN",
+                        referenceType: "StockIn",
+                        referenceId: created._id,
+                        docNo: header.docNo,
+                        createdBy: req.user?._id,
+                        date: header.date || header.createdAt,
+                        remarks: remarks || "Stock In added via bulk Excel view",
+                        session
+                    });
+
+                    if (sellingPrice != null && sellingPrice > 0) {
+                        await recordSellingPriceChangeIfModified({
+                            productId,
+                            newSellingPrice: sellingPrice,
+                            source: "Stock In",
+                            expiryDate: normalizedExp,
+                            userObj: req.user,
+                            session
+                        });
+                    }
+
+                    touchedProductIds.add(String(productId));
+                    processedCount++;
+                } else {
+                    const item = await StockInItem.findById(itemId).session(session);
+                    if (!item) continue;
+
+                    const header = await StockInHeader.findById(item.stockInHeaderId).session(session);
+                    if (supplier !== undefined) item.supplier = supplier || null;
+                    if (supplierDocNo !== undefined) item.supplierDocNo = supplierDocNo;
+                    if (supplier !== undefined || supplierDocNo !== undefined) {
+                        await item.save(session ? { session } : {});
+                    }
+
+                    if (isDeleted) {
+                        if (item.expiry) {
+                            const oldBal = await findMatchingStockBalance(item.productId, item.expiry, item.batchNumber, item.locationId, session);
+                            if (oldBal) {
+                                oldBal.quantity = Math.max(0, (oldBal.quantity || 0) - (item.quantity || 0));
+                                await oldBal.save(session ? { session } : {});
+                            }
+                        }
+                        await InventoryTransaction.deleteMany({ referenceId: item._id }, session ? { session } : {});
+                        await StockInItem.findByIdAndDelete(item._id, session ? { session } : {});
+                        touchedProductIds.add(String(item.productId));
+                        processedCount++;
+                    } else {
+                        const prevSelling = Number(item.sellingPrice || 0);
+                        const changedPids = await updateStockInItemHelper({
+                            item,
+                            productId: productId || item.productId,
+                            quantity,
+                            purchasingPrice,
+                            sellingPrice,
+                            expiry,
+                            remarks,
+                            docNo: header?.docNo || rawUpdate.docNo || 0,
+                            reqUser: req.user,
+                            session,
+                            skipRecalc: true
+                        });
+                        changedPids.forEach((pid) => touchedProductIds.add(String(pid)));
+
+                        if (sellingPrice != null && sellingPrice > 0 && sellingPrice !== prevSelling) {
+                            await recordSellingPriceChangeIfModified({
+                                productId: productId || item.productId,
+                                newSellingPrice: sellingPrice,
+                                source: "Stock In",
+                                expiryDate: normalizeExpiryDate(expiry || item.expiry),
+                                userObj: req.user,
+                                session
+                            });
+                        }
+                        processedCount++;
+                    }
+                }
+            }
+
+            for (const pId of touchedProductIds) {
+                await recalculateRunningBalances(pId, session);
+            }
+
+            return { count: processedCount, touchedProducts: touchedProductIds.size };
+        };
+
+        try {
+            const session = await mongoose.startSession();
+            let useTransaction = true;
+            try {
+                session.startTransaction();
+            } catch (e) {
+                useTransaction = false;
+                session.endSession();
+            }
+
+            if (useTransaction) {
+                try {
+                    const out = await executeUpdate(session);
+                    await session.commitTransaction();
+                    session.endSession();
+                    return res.status(200).json({ msg: "success", count: out.count, result: "Bulk update completed" });
+                } catch (txError) {
+                    await session.abortTransaction();
+                    session.endSession();
+
+                    const errorMsg = txError.message || '';
+                    const isTxUnsupported = errorMsg.includes('replica set') ||
+                        errorMsg.includes('Transaction numbers') ||
+                        errorMsg.includes('does not support') ||
+                        txError.code === 20 ||
+                        txError.codeName === 'IllegalOperation';
+
+                    if (isTxUnsupported) {
+                        console.warn('⚠️ MongoDB transaction unsupported. Retrying without transaction.');
+                        const out = await executeUpdate(null);
+                        return res.status(200).json({ msg: "success", count: out.count, result: "Bulk update completed" });
+                    } else {
+                        throw txError;
+                    }
+                }
+            } else {
+                const out = await executeUpdate(null);
+                return res.status(200).json({ msg: "success", count: out.count, result: "Bulk update completed" });
+            }
+        } catch (err) {
+            console.error("Bulk update all stock in error:", err);
+            return res.status(500).json({ msg: "error", result: err.message, error: err.message });
         }
     },
 
